@@ -4,7 +4,7 @@ Pure-Kotlin port of [Daughter](https://cdn.openai.com/ctf-cdn/daughter-poetry-sa
 a tiny character-level model of Traditional Chinese poetry, with native local English ↔ Traditional Chinese
 translation directly on the JVM.
 
-Needs **JDK 21**. Models are downloaded automatically on first run into `~/.cache/daughter`
+Needs **JDK 21+** (the Docker image runs on **JDK 25 LTS**). Models are downloaded automatically on first run into `~/.cache/daughter`
 (override with `DAUGHTER_MODEL_DIR` and `TRANSLATION_DIR`).
 
 ```sh
