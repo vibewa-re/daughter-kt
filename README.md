@@ -29,6 +29,15 @@ daughter.generate("my old cat").englishLines().forEach(::println)
 
 `Daughter` works on its own if you only need Traditional Chinese.
 
+`Daughter.load()` defaults to `Daughter.Mode.PAGE`. It follows the original sampler's
+order of operations, using doubles until the log probabilities are rounded to floats.
+For a seeded comparison, use the same Chinese prompt, poem prefix, length, temperature
+and seed, then compare `Daughter.generate(...).text` before trimming or translation.
+Different JavaScript engines and JVMs can round exponential and logarithm results differently.
+
+Use `Daughter.load(Daughter.Mode.FAST)` for the faster fused FP32 implementation.
+It can choose a different character for the same seed. Each instance loads one mode.
+
 ## Discord bot
 
 Supports both server installs and user installs (servers, DMs, and group chats):

@@ -400,7 +400,9 @@ private class Bot(
         val userId = event.user.idLong
         if (!isAllowed(userId)) {
             log.info("Refused user {}", event.user.id)
-            event.reply("Sorry, you are not on this bot's list.").setEphemeral(true).queue()
+            event.reply("Sorry, you are not on this bot's list.")
+                .setAllowedMentions(emptyList())
+                .setEphemeral(true).queue()
             return
         }
 
@@ -416,14 +418,18 @@ private class Bot(
                 ephemeral = event.getOption("ephemeral")?.asBoolean ?: false,
             ).validated()
         } catch (e: IllegalArgumentException) {
-            event.reply(e.message ?: "Invalid option.").setEphemeral(true).queue()
+            event.reply(e.message ?: "Invalid option.")
+                .setAllowedMentions(emptyList())
+                .setEphemeral(true).queue()
             return
         }
 
         val waitMs = rateLimiter.checkAndRecord(userId)
         if (waitMs > 0L) {
             val secs = String.format(Locale.US, "%.1f", waitMs / 1000.0)
-            event.reply("Please wait ${secs}s before requesting another poem.").setEphemeral(true).queue()
+            event.reply("Please wait ${secs}s before requesting another poem.")
+                .setAllowedMentions(emptyList())
+                .setEphemeral(true).queue()
             return
         }
 
@@ -432,6 +438,7 @@ private class Bot(
             worker.execute { sendPoem(event.hook, userId, request) }
         } catch (_: RejectedExecutionException) {
             event.hook.sendMessage("Too many poems at once. Try again in a moment.")
+                .setAllowedMentions(emptyList())
                 .setEphemeral(true)
                 .queue()
         }
@@ -440,13 +447,17 @@ private class Bot(
     private fun handleStats(event: SlashCommandInteractionEvent) {
         val userId = event.user.idLong
         if (!isAllowed(userId)) {
-            event.reply("Sorry, you are not on this bot's list.").setEphemeral(true).queue()
+            event.reply("Sorry, you are not on this bot's list.")
+                .setAllowedMentions(emptyList())
+                .setEphemeral(true).queue()
             return
         }
         val waitMs = rateLimiter.checkAndRecord(userId)
         if (waitMs > 0L) {
             val secs = String.format(Locale.US, "%.1f", waitMs / 1000.0)
-            event.reply("Please wait ${secs}s before checking stats.").setEphemeral(true).queue()
+            event.reply("Please wait ${secs}s before checking stats.")
+                .setAllowedMentions(emptyList())
+                .setEphemeral(true).queue()
             return
         }
         val ephemeral = event.getOption("ephemeral")?.asBoolean ?: false
@@ -458,7 +469,9 @@ private class Bot(
         val userId = event.user.idLong
         if (!config.isAdmin(userId)) {
             log.info("Refused whitelist command from non-admin {}", event.user.id)
-            event.reply("Only bot admins can view or toggle the whitelist.").setEphemeral(true).queue()
+            event.reply("Only bot admins can view or toggle the whitelist.")
+                .setAllowedMentions(emptyList())
+                .setEphemeral(true).queue()
             return
         }
         val requested = event.getOption("enabled")?.asBoolean
@@ -466,13 +479,17 @@ private class Bot(
             val status = if (whitelistEnabled.get()) "ENABLED" else "DISABLED (open access)"
             event.reply(
                 "User whitelist is currently **$status** (${config.allowedUsers.size} whitelisted, ${config.adminUsers.size} admin(s)).",
-            ).setEphemeral(true).queue()
+            )
+                .setAllowedMentions(emptyList())
+                .setEphemeral(true).queue()
             return
         }
         whitelistEnabled.set(requested)
         val status = if (requested) "ENABLED" else "DISABLED (open access)"
         log.info("Admin {} set user whitelist to {}", event.user.id, status)
-        event.reply("User whitelist is now **$status**.").setEphemeral(true).queue()
+        event.reply("User whitelist is now **$status**.")
+            .setAllowedMentions(emptyList())
+            .setEphemeral(true).queue()
     }
 
     override fun onButtonInteraction(event: ButtonInteractionEvent) {
@@ -480,7 +497,9 @@ private class Bot(
         if (!cid.startsWith(REROLL_PREFIX)) return
         val userId = event.user.idLong
         if (!isAllowed(userId)) {
-            event.reply("Sorry, you are not on this bot's list.").setEphemeral(true).queue()
+            event.reply("Sorry, you are not on this bot's list.")
+                .setAllowedMentions(emptyList())
+                .setEphemeral(true).queue()
             return
         }
 
@@ -488,19 +507,24 @@ private class Bot(
         val (request, wrongOwner) = rerolls.get(key, userId)
         if (wrongOwner) {
             event.reply("Only the person who requested this poem can reroll it. Use `/daughter` to write your own!")
+                .setAllowedMentions(emptyList())
                 .setEphemeral(true)
                 .queue()
             return
         }
         if (request == null) {
-            event.reply("That reroll button has expired. Run `/daughter` again!").setEphemeral(true).queue()
+            event.reply("That reroll button has expired. Run `/daughter` again!")
+                .setAllowedMentions(emptyList())
+                .setEphemeral(true).queue()
             return
         }
 
         val waitMs = rateLimiter.checkAndRecord(userId)
         if (waitMs > 0L) {
             val secs = String.format(Locale.US, "%.1f", waitMs / 1000.0)
-            event.reply("Please wait ${secs}s before rerolling.").setEphemeral(true).queue()
+            event.reply("Please wait ${secs}s before rerolling.")
+                .setAllowedMentions(emptyList())
+                .setEphemeral(true).queue()
             return
         }
 
@@ -509,6 +533,7 @@ private class Bot(
             worker.execute { sendPoem(event.hook, userId, request) }
         } catch (_: RejectedExecutionException) {
             event.hook.sendMessage("Too many poems at once. Try again in a moment.")
+                .setAllowedMentions(emptyList())
                 .setEphemeral(true)
                 .queue()
         }
@@ -527,7 +552,7 @@ private class Bot(
                 translateOutput = request.language != LanguageMode.CHINESE,
             )
             val tokIn = countInputTokens(poem.opening, request.newPoem)
-            val tokOut = request.length
+            val tokOut = poem.generatedTokens.takeIf { it >= 0 } ?: request.length
             stats.record(userId, tokIn, tokOut)
 
             val rerollId = rerolls.put(userId, request)
@@ -537,7 +562,9 @@ private class Bot(
                 .queue()
         } catch (e: Exception) {
             log.error("Could not write a poem", e)
-            hook.sendMessage("Something went wrong writing that poem.").setEphemeral(true).queue()
+            hook.sendMessage("Something went wrong writing that poem.")
+                .setAllowedMentions(emptyList())
+                .setEphemeral(true).queue()
         }
     }
 }

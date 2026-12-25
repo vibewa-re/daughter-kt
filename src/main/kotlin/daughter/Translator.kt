@@ -77,11 +77,12 @@ public class Translator(
         if (english.isBlank()) return ""
 
         val lines = english.split('\n').map { it.trim() }
-        val nonEmpty = lines.filter { it.isNotEmpty() }
-        val translatedLines = if (nonEmpty.isEmpty()) emptyArray() else enZh.translateSentences(nonEmpty)
-        var tIdx = 0
+        // Keep this index local to one request, just like the Chinese sentence index.
+        val units = LinkedHashMap<String, Int>()
+        for (line in lines) if (line.isNotEmpty()) units.putIfAbsent(line, units.size)
+        val translatedLines = enZh.translateSentences(units.keys.toList())
         val result = lines.joinToString("\n") { line ->
-            if (line.isEmpty()) "" else translatedLines[tIdx++]
+            if (line.isEmpty()) "" else translatedLines[units.getValue(line)]
         }.trim()
         return buildString(result.length) {
             for (ch in result) append(FULL_WIDTH[ch] ?: ch)

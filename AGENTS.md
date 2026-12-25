@@ -19,7 +19,7 @@ This codebase is intended to face untrusted users in public Discord servers, DMs
   - Keep `RateLimiter`, `UsageStats`, and `RerollStore` strictly bounded (LRU/eviction + TTL on rerolls) so high-cardinality spam from many user IDs cannot OOM the process.
   - Keep `RerollStore` locked to the original requester and check allowlist + cooldown on both slash commands and button interactions.
   - Keep `/daughter-whitelist` strictly locked to `ADMIN_USERS` (ephemeral replies only) and fail closed when `WHITELIST_ENABLED=true` with no allowed/admin users.
-  - Wipe mutable user-derived buffers (`words`, `promptBuf`, `carried`, logits/states) in `finally` before returning pooled `Model.Context` / `MarianModel.Workspace` instances to their bounded pools.
+  - Wipe all touched mutable user-derived buffers (KV caches, scratch activations, `words`, `promptBuf`, `carried`, logits/states, dynamic shortlist entries) in `finally` before returning pooled `DaughterEngine.Session` / `MarianModel.Workspace` instances to their bounded pools.
 - **Hardened downloads & container:**
   - `ModelDownloader` must only use pinned HTTPS URLs with `Redirect.NEVER`, strict compressed and decompressed byte caps (anti-gzip-bomb), mandatory SHA-256 verification before atomic file replacement, and zero writes when verified files already exist.
   - Keep the Docker container compatible with `read_only: true`, non-root user, `cap_drop: [ALL]`, `no-new-privileges:true`, and `-Xmx512m` (`mem_limit: 1g`), pre-downloading models at image build time.
@@ -32,10 +32,11 @@ This codebase is intended to face untrusted users in public Discord servers, DMs
 
 ## Performance & Numerical Parity
 
+- Keep both `Daughter.Mode.PAGE` (default, browser-exact FP64 arithmetic in `PageModel.kt` with 4-token batching, no `Math.fma`, left-associative summation, and `Float32Array` log-prob rounding) and `Daughter.Mode.FAST` (fused FP32 AVX2 FMA kernels in `Model.kt`) sharing `DaughterEngine` and `DaughterWeights`.
 - Preserve HotSpot C2 SuperWord AVX2 FMA vectorization in `Model.kt` and `MarianModel.kt`:
   - Keep weight matrices transposed as 2D `Array<FloatArray>` (Daughter) or native `int8` 2D `Array<ByteArray>` (Marian) so zero-offset column indexing avoids C2 same-type array aliasing barriers.
   - Keep hot kernels `internal` (not `private` top-level functions called from inner classes) so Kotlin does not emit synthetic `access$` bridge methods, and keep `B4/B3/B2` GEMM variants in small separate methods to avoid C2 OSR deoptimizations.
-  - Keep `O · V` fusion, Layer 0 precomputed vocabulary tables, exact `bias` row deduplication (`192 KB -> 1.5 KB`), Toeplitz `position.0/1/2` compression (`192 KB -> 1.5 KB`, using zero-offset `System.arraycopy` in `attentionScoresRevU8Fma`), sparse ReLU FFN compaction, 4-token × 2-column FMA batched GEMM, split `expVecF32Split`, and Marian single-core lockstep batched decoding (`translateSentences`) with per-sentence attention slices and shortlist candidate masking.
+  - Keep `O · V` fusion, Layer 0 precomputed vocabulary tables, exact `bias` row deduplication (`192 KB -> 1.5 KB`), Toeplitz `position.0/1/2` compression (`192 KB -> 1.5 KB`, using zero-offset `System.arraycopy` in `attentionScoresRevU8Fma`), branchless sparse ReLU FFN compaction, 4-token × 2-column FMA batched GEMM, split `expVecF32Split`, early poem-break stopping (`stopAtPoemEnd = !full`), precomputed Marian decoder step-0/layer-0 state, and Marian single-core lockstep batched decoding (`translateSentences`) with per-sentence attention slices and shortlist candidate masking.
 - Always verify changes with `./gradlew test installDist`:
-  - All 6 `reference.tsv` log-prob vectors must stay `< 1e-5` and all 6 seeded sample strings must match exactly.
-  - Translation tests must pass with zero spawned child processes.
+  - `Mode.PAGE` must match the browser worker's `reference.tsv` log-probs and seeded samples (including boundary seed `2338`); `Mode.FAST` must stay `< 1e-5` on all 6 `reference.tsv` log-prob vectors and match all 6 seeded reference strings.
+  - Translation tests must pass with zero spawned child processes and work on a fresh clone (calling `ModelDownloader.ensureTranslation` before direct `MarianModel.load`).

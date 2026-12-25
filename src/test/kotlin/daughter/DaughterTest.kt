@@ -22,20 +22,25 @@ class DaughterTest {
     // Recorded by running the page's own JavaScript.
     private val references = javaClass.getResource("/reference.tsv")!!.readText().trimEnd('\n').split('\n').map(::Reference)
 
-    private fun run(r: Reference) =
-        daughter.generate(r.input, r.length, r.temperature, r.seed, newPoem = false).text
+    private fun run(r: Reference, engine: Daughter = daughter) =
+        engine.generate(r.input, r.length, r.temperature, r.seed, newPoem = false).text
 
     @Test fun `log probabilities match the page`() {
         assertEquals(6, references.size)
         for (r in references) {
-            val worst = daughter.logProbs(r.input).zip(r.logProbs) { a, b -> abs(a - b) }.max()
-            println("worst log-prob difference: $worst")
+            assertEquals(r.logProbs, daughter.logProbs(r.input).map { it.toDouble() }, r.input)
+            val worst = fast.logProbs(r.input).zip(r.logProbs) { a, b -> abs(a - b) }.max()
             assertTrue(worst < 1e-5, "${r.input}: $worst")
         }
     }
 
     @Test fun `seeded samples match the page`() {
-        for (r in references) assertEquals(r.text, run(r))
+        for (r in references) {
+            assertEquals(r.text, run(r))
+            assertEquals(r.text, run(r, fast))
+        }
+        // The first draw here falls on opposite sides of a rounding boundary in PAGE and FAST.
+        assertEquals("隨", daughter.generate("今夜的月", length = 1, temperature = 0.85, seed = 2338L).text)
     }
 
     @Test fun `one instance serves several threads`() {
@@ -103,6 +108,46 @@ class DaughterTest {
         assertEquals("月", Completion("月", "~", 1).poem)
     }
 
+    @Test fun `short generation stops at exactly the break used by Completion poem`() {
+        // These seeds exercise breaks at indices 15, 16, 17 and 18, as well as earlier breaks.
+        for (seed in listOf(1L, 32L, 8L, 13L)) {
+            for (length in listOf(1, 16, 17, 18, 80)) {
+                val full = daughter.generate("月", length, seed = seed)
+                val short = daughter.generateCompletion("月", length, 0.85, seed, newPoem = true, stopAtPoemEnd = true)
+                val end = full.text.indexOf('~', 16)
+                assertEquals(length, full.text.length)
+                assertEquals(if (end < 0) full.text else full.text.take(end + 1), short.text)
+                assertEquals(full.poem, short.poem)
+            }
+        }
+    }
+
+    @Test fun `bilingual mode keeps full text on request and validates before translation`() {
+        val closed = Translator().also { it.close() }
+        val writer = BilingualDaughter(daughter, closed)
+        for (newPoem in listOf(true, false)) {
+            val completion = daughter.generate("月", 260, seed = 32, newPoem = newPoem)
+            val short = writer.generate("月", 260, seed = 32, newPoem = newPoem, full = false, translateOutput = false)
+            val full = writer.generate("月", 260, seed = 32, newPoem = newPoem, full = true, translateOutput = false)
+            assertEquals(completion.poem, short.chinese)
+            val lines = ("月" + completion.text).replace('~', '\n').lines().map { it.trim() }.filter { it.isNotEmpty() }
+            assertEquals(lines.joinToString("\n"), full.chinese)
+        }
+        assertFailsWith<IllegalArgumentException> { writer.generate("moon", length = 1025) }
+        assertFailsWith<IllegalArgumentException> { writer.generate("moon", temperature = Double.NaN) }
+        assertFailsWith<IllegalArgumentException> { writer.generate("moon", seed = -1L) }
+        assertFailsWith<IllegalArgumentException> { writer.generate("😀".repeat(257)) }
+    }
+
+    @Test fun `extreme logits keep both exponential clamps`() {
+        val values = floatArrayOf(-Float.MAX_VALUE, -100f, -87f, -1f, 0f, 1f, 100f, Float.MAX_VALUE)
+        val out = FloatArray(values.size)
+        expVecF32Split(values, IntArray(values.size), FloatArray(values.size), out, values.size, 0f, 1f)
+        assertTrue(out.all { it.isFinite() && it > 0f && it <= 1f })
+        assertTrue(out.take(3).all { it == out[2] })
+        assertTrue(out.drop(4).all { it == 1f })
+    }
+
     @Test fun `irc lines are safe to send`() {
         assertEquals(listOf("月兒來", "花"), Completion("月", "兒來\n花", 1).ircLines())
         assertEquals(listOf("新詩"), Completion("", "~新詩~", 1).ircLines())
@@ -114,5 +159,6 @@ class DaughterTest {
 
     private companion object {
         val daughter = Daughter.load()
+        val fast = Daughter.load(Daughter.Mode.FAST)
     }
 }

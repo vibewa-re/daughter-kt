@@ -1,17 +1,7 @@
 package daughter
 
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import java.util.Arrays
-import java.util.concurrent.ConcurrentLinkedQueue
-import java.util.concurrent.atomic.AtomicInteger
 
-internal const val VOCAB = 384
-private const val WIDTH = 128
-private const val HALF = WIDTH / 2
-private const val PERIOD = 128
-private const val HEADS = 2
-private const val UNKNOWN = 1
 private const val QKV_OUT = HEADS * 3 * WIDTH // 768
 private const val HEAD_OUT = VOCAB + 2 * WIDTH // 640: [output(384), ptrQ*scale(128), ptrK(128)]
 private const val DYN_SLOTS = HEADS + 1 // 3 dynamic K-cache slots: Layer1 Head0, Layer1 Head1, Pointer
@@ -48,15 +38,8 @@ private const val EXP_C6 = 5.0000001201e-1f
  * 5. Softmax and sampling use AVX2-vectorized split FP32 exp and in-place pointer `logAddExp`.
  * 6. Prefill and context-window rollovers skip unneeded output logits and run batched GEMM.
  */
-internal class Model(vocabulary: String, weights: ByteArray) {
-    val characters: List<String> = vocabulary.codePoints().toArray().map { String(Character.toChars(it)) }
-    val allBmp: Boolean
-    val charTable: CharArray
-
-    private val bmpIds = ShortArray(65536) { UNKNOWN.toShort() }
-    private val extraIds: Map<Int, Int>
-
-    private val bias2D: Array<FloatArray> // [128][384]
+internal class Model(vocabulary: String, weights: DaughterWeights) : DaughterEngine(vocabulary) {
+    private val bias2D = weights.bias2D
     private val input: Array<FloatArray> // [384][128]
 
     // Layer 0 precomputed vocabulary tables (eliminates Layer 0 Q, K, V, O matmuls & K·Q dots).
@@ -74,119 +57,36 @@ internal class Model(vocabulary: String, weights: ByteArray) {
     private val l1FirstT: Array<FloatArray> // [128][128]
     private val l1SecondT: Array<FloatArray> // [128][128]
 
-    private val pos0Rev: FloatArray? // [128] reversed Toeplitz diagonal (512 B) when Toeplitz
-    private val pos1Rev: FloatArray?
-    private val ptrPosRev: FloatArray?
-    private val pos0: Array<FloatArray>? // [128][128] fallback for non-Toeplitz weights
-    private val pos1: Array<FloatArray>?
-    private val ptrPos: Array<FloatArray>?
+    private val pos0Rev = weights.pos0Rev
+    private val pos1Rev = weights.pos1Rev
+    private val ptrPosRev = weights.ptrPosRev
+    private val pos0 = weights.pos0
+    private val pos1 = weights.pos1
+    private val ptrPos = weights.ptrPos
 
     // Final head weights.
     private val headT: Array<FloatArray> // [128][640]: [output(384), ptrQ*scale(128), ptrK(128)]
     private val ptrKT: Array<FloatArray> // [128][128]: ptrK alone for prefill/rollover
 
-    private val maxPooled = Runtime.getRuntime().availableProcessors().coerceIn(2, 8)
-    private val pooledCount = AtomicInteger(0)
-    private val pool = ConcurrentLinkedQueue<Context>()
-
     init {
-        val codePoints = vocabulary.codePoints().toArray()
-        val seen = HashSet<Int>(VOCAB * 2)
-        val extras = HashMap<Int, Int>()
-        var bmpOnly = true
-        charTable = CharArray(VOCAB)
-        require(codePoints.size == VOCAB) { "Unexpected vocabulary size" }
-        for (i in 0 until VOCAB) {
-            val cp = codePoints[i]
-            require(seen.add(cp)) { "Unexpected vocabulary size" }
-            if (cp in 0..0xFFFF) {
-                bmpIds[cp] = i.toShort()
-                charTable[i] = cp.toChar()
-            } else {
-                bmpOnly = false
-                extras[cp] = i
-            }
-        }
-        allBmp = bmpOnly
-        extraIds = extras
-
-        val floats = ByteBuffer.wrap(weights).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
-        fun take(columns: Int) = FloatArray(WIDTH * columns).also { floats.get(it) }
-        fun square() = take(WIDTH)
-
-        // Order matches the weight manifest in the page.
-        val descriptors = take(VOCAB)
-        val biasFlat = take(VOCAB)
-        // Deduplicate identical bias rows (in the OpenAI Daughter weights all 128 rows are
-        // bit-for-bit identical, shrinking 192 KB -> 1.5 KB L1-resident with zero hot-path branches).
-        val biasRow0 = FloatArray(VOCAB) { v -> biasFlat[v] }
-        var uniformBias = true
-        outer@ for (pos in 1 until PERIOD) {
-            val off = pos * VOCAB
-            for (v in 0 until VOCAB) {
-                if (biasFlat[off + v] != biasRow0[v]) {
-                    uniformBias = false
-                    break@outer
-                }
-            }
-        }
-        bias2D = if (uniformBias) {
-            Array(PERIOD) { biasRow0 }
-        } else {
-            Array(PERIOD) { pos -> FloatArray(VOCAB) { v -> biasFlat[pos * VOCAB + v] } }
-        }
-
-        // Compress lower-triangular Toeplitz position matrices (192 KB -> 1.5 KB L1-resident),
-        // keeping a general 2D fallback if custom weights are ever non-Toeplitz.
-        fun loadPosition(): Pair<FloatArray?, Array<FloatArray>?> {
-            val flat = square()
-            val lastRowOff = (PERIOD - 1) * PERIOD
-            val rev = FloatArray(PERIOD) { col -> flat[lastRowOff + col] }
-            var toeplitz = true
-            check@ for (row in 0 until PERIOD - 1) {
-                val rOff = row * PERIOD
-                val base = (PERIOD - 1) - row
-                for (col in 0..row) {
-                    if (flat[rOff + col] != rev[base + col]) {
-                        toeplitz = false
-                        break@check
-                    }
-                }
-            }
-            return if (toeplitz) {
-                rev to null
-            } else {
-                null to Array(PERIOD) { row -> FloatArray(PERIOD) { col -> flat[row * PERIOD + col] } }
-            }
-        }
-        val (p0r, p0m) = loadPosition()
-        val (p1r, p1m) = loadPosition()
-        val (ppr, ppm) = loadPosition()
-        pos0Rev = p0r
-        pos0 = p0m
-        pos1Rev = p1r
-        pos1 = p1m
-        ptrPosRev = ppr
-        ptrPos = ppm
-
-        val inputD = embedding(take(VOCAB), square(), descriptors)
+        val inputD = weights.inputD
         input = Array(VOCAB) { v -> FloatArray(WIDTH) { i -> inputD[v][i].toFloat() } }
-        val outputD = embedding(take(VOCAB), square(), descriptors)
-
+        val outputD = weights.outputD
         val normInputD = Array(VOCAB) { v -> rmsNormD(inputD[v]) }
 
         // Layer 0
-        l0FirstT = transposeSquare(square())
-        l0SecondT = transposeSquare(square())
-        val l0Heads = Array(HEADS) {
-            val q = square()
-            val k = square()
-            val v = square()
-            val o = square()
-            val ov = matMulSquareD(o, v)
-            val ovTable = Array(VOCAB) { w -> transformDtoF(ov, normInputD[w]) }
-            val qTable = Array(VOCAB) { w -> transformScaledD(q, normInputD[w], INV_SQRT_WIDTH) }
-            val kTable = Array(VOCAB) { w -> transformD(k, normInputD[w]) }
+        l0FirstT = transposeSquare(weights.layers[0].first)
+        l0SecondT = transposeSquare(weights.layers[0].second)
+        val l0Heads = Array(HEADS) { h ->
+            val head = weights.layers[0].heads[h]
+            val q = head.q
+            val k = head.k
+            val ov = matMulSquareD(head.o, head.v)
+            val projected = projectVocabulary(ov, normInputD)
+            val ovTable = Array(VOCAB) { w -> FloatArray(WIDTH) { i -> projected[w][i].toFloat() } }
+            val qTable = projectVocabulary(q, normInputD)
+            for (row in qTable) for (i in 0 until WIDTH) row[i] *= INV_SQRT_WIDTH
+            val kTable = projectVocabulary(k, normInputD)
             val topDot = computeHalfDots(qTable, kTable, 0, HALF)
             val botDot = computeHalfDots(qTable, kTable, HALF, WIDTH)
             Triple(ovTable, topDot, botDot)
@@ -199,15 +99,14 @@ internal class Model(vocabulary: String, weights: ByteArray) {
         l0BotDot1 = l0Heads[1].third
 
         // Layer 1 (fuse O*V into V inside l1QkvT)
-        l1FirstT = transposeSquare(square())
-        l1SecondT = transposeSquare(square())
+        l1FirstT = transposeSquare(weights.layers[1].first)
+        l1SecondT = transposeSquare(weights.layers[1].second)
         l1QkvT = Array(WIDTH) { FloatArray(QKV_OUT) }
         for (h in 0 until HEADS) {
-            val q = square()
-            val k = square()
-            val v = square()
-            val o = square()
-            val ov = matMulSquareD(o, v)
+            val head = weights.layers[1].heads[h]
+            val q = head.q
+            val k = head.k
+            val ov = matMulSquareD(head.o, head.v)
             val qOff = h * 3 * WIDTH
             val kOff = qOff + WIDTH
             val ovOff = kOff + WIDTH
@@ -223,8 +122,8 @@ internal class Model(vocabulary: String, weights: ByteArray) {
         }
 
         // Pointer + fused output head
-        val pq = square()
-        val pk = square()
+        val pq = weights.pointerQ
+        val pk = weights.pointerK
         ptrKT = transposeSquare(pk)
         headT = Array(WIDTH) { c ->
             val col = FloatArray(HEAD_OUT)
@@ -235,47 +134,12 @@ internal class Model(vocabulary: String, weights: ByteArray) {
             }
             col
         }
-        require(!floats.hasRemaining()) { "Unexpected weights size" }
     }
 
-    fun knows(codePoint: Int): Boolean =
-        if (codePoint in 0..0xFFFF) {
-            bmpIds[codePoint].toInt() != UNKNOWN || codePoint == charTable[UNKNOWN].code
-        } else {
-            codePoint in extraIds
-        }
-
-    fun tokenId(codePoint: Int): Int =
-        if (codePoint in 0..0xFFFF) bmpIds[codePoint].toInt() else (extraIds[codePoint] ?: UNKNOWN)
-
-    fun context(): Context = Context()
-
-    /** Borrows a reusable [Context] from a bounded pool, wiping mutable state on return. */
-    inline fun <T> withContext(block: (Context) -> T): T {
-        val ctx = borrowContext()
-        try {
-            return block(ctx)
-        } finally {
-            returnContext(ctx)
-        }
-    }
-
-    @PublishedApi
-    internal fun borrowContext(): Context =
-        pool.poll()?.also { pooledCount.decrementAndGet() } ?: Context()
-
-    @PublishedApi
-    internal fun returnContext(ctx: Context) {
-        ctx.clear()
-        if (pooledCount.incrementAndGet() <= maxPooled) {
-            pool.offer(ctx)
-        } else {
-            pooledCount.decrementAndGet()
-        }
-    }
+    override fun context(): Context = Context()
 
     /** Text read so far, as cached keys and values for up to [PERIOD] characters. */
-    inner class Context {
+    inner class Context : Session {
         internal val words = IntArray(PERIOD)
         private val l0Vals0 = Array(PERIOD) { l0Ov0[0] }
         private val l0Vals1 = Array(PERIOD) { l0Ov1[0] }
@@ -299,13 +163,15 @@ internal class Model(vocabulary: String, weights: ByteArray) {
         private val expPoly = FloatArray(VOCAB)
         private val sampleW = FloatArray(VOCAB)
         private val sampleBlockSums = DoubleArray(VOCAB / 16)
-        private val promptBuf = IntArray(260)
+        // Even a full supplementary-plane prompt with a prepended '~' fits the wiped buffer.
+        private val promptBuf = IntArray(2 * Daughter.MAX_PROMPT + 1)
 
         // Batched prefill / rollover scratch buffers (allocated lazily on first batch >= 4).
         private var batchX: Array<FloatArray>? = null
         private var batchNorm: Array<FloatArray>? = null
         private var batchQkv: Array<FloatArray>? = null
         private var batchHidden: Array<FloatArray>? = null
+        private var batchRowsUsed = 0
 
         private fun ensureBatchBuffers() {
             if (batchX == null) {
@@ -316,16 +182,42 @@ internal class Model(vocabulary: String, weights: ByteArray) {
             }
         }
 
-        internal fun clear() {
+        override fun clear() {
             size = 0
             hasLogits = false
             Arrays.fill(words, 0)
             Arrays.fill(promptBuf, 0)
-            for (s in 0 until DYN_SLOTS) Arrays.fill(carried[s], 0f)
-            Arrays.fill(headOut, 0, VOCAB, 0f)
+            // These references encode the token sequence. Reset them without modifying the model tables.
+            l0Vals0.fill(l0Ov0[0])
+            l0Vals1.fill(l0Ov1[0])
+            for (s in 0 until DYN_SLOTS) {
+                carried[s].fill(0f)
+                for (column in keys[s]) column.fill(0f)
+            }
+            for (head in l1Vals) for (row in head) row.fill(0f)
+            x.fill(0f)
+            norm.fill(0f)
+            qkvOut.fill(0f)
+            hidden.fill(0f)
+            nzIdx.fill(0)
+            nzVal.fill(0f)
+            scores.fill(0f)
+            attnW.fill(0f)
+            headOut.fill(0f)
+            expPow2.fill(0)
+            expPoly.fill(0f)
+            sampleW.fill(0f)
+            sampleBlockSums.fill(0.0)
+            for (b in 0 until batchRowsUsed) {
+                batchX!![b].fill(0f)
+                batchNorm!![b].fill(0f)
+                batchQkv!![b].fill(0f)
+                batchHidden!![b].fill(0f)
+            }
+            batchRowsUsed = 0
         }
 
-        fun write(text: String) {
+        override fun write(text: String) {
             val len = text.length
             if (len == 0) return
             val buf = if (len <= promptBuf.size) promptBuf else IntArray(len)
@@ -351,7 +243,7 @@ internal class Model(vocabulary: String, weights: ByteArray) {
             }
         }
 
-        fun write(word: Int) {
+        override fun write(word: Int) {
             write(word, needLogits = true)
         }
 
@@ -366,7 +258,7 @@ internal class Model(vocabulary: String, weights: ByteArray) {
         }
 
         /** Log probabilities for the next character (exact normalized, computed on demand). */
-        fun logProbs(): FloatArray {
+        override fun logProbs(): FloatArray {
             check(hasLogits) { "Nothing written yet" }
             val ho = headOut
             var max = Double.NEGATIVE_INFINITY
@@ -381,7 +273,7 @@ internal class Model(vocabulary: String, weights: ByteArray) {
         }
 
         /** Samples the next token directly from in-place unnormalized log-probs using AVX2 exp. */
-        internal fun sampleNext(invTemperature: Double, draw01: Double): Int {
+        override fun sampleNext(temperature: Double, draw01: Double): Int {
             check(hasLogits) { "Nothing written yet" }
             val ho = headOut
             var max = ho[0]
@@ -393,7 +285,7 @@ internal class Model(vocabulary: String, weights: ByteArray) {
                     maxIdx = i
                 }
             }
-            val invTF = invTemperature.toFloat()
+            val invTF = (1.0 / temperature).toFloat()
             val w = sampleW
             expVecF32Split(ho, expPow2, expPoly, w, VOCAB, max, invTF)
             w[UNKNOWN] = 0f
@@ -603,6 +495,7 @@ internal class Model(vocabulary: String, weights: ByteArray) {
 
         private fun stepBatch(tokens: IntArray, start: Int, count: Int, needLastLogits: Boolean) {
             ensureBatchBuffers()
+            batchRowsUsed = maxOf(batchRowsUsed, count)
             val bx = batchX!!
             val bn = batchNorm!!
             val bqkv = batchQkv!!
@@ -742,9 +635,6 @@ internal class Model(vocabulary: String, weights: ByteArray) {
     }
 }
 
-private fun transposeSquare(rowMajor: FloatArray): Array<FloatArray> =
-    Array(WIDTH) { c -> FloatArray(WIDTH) { r -> rowMajor[r * WIDTH + c] } }
-
 private fun matMulSquareD(a: FloatArray, b: FloatArray): DoubleArray {
     val out = DoubleArray(WIDTH * WIDTH)
     for (r in 0 until WIDTH) {
@@ -768,33 +658,6 @@ private fun rmsNormD(x: DoubleArray): DoubleArray {
     return DoubleArray(WIDTH) { x[it] * inv }
 }
 
-private fun transformD(matrix: FloatArray, vector: DoubleArray): DoubleArray {
-    var p = 0
-    return DoubleArray(WIDTH) {
-        var sum = 0.0
-        for (c in 0 until WIDTH) sum += vector[c] * matrix[p++].toDouble()
-        sum
-    }
-}
-
-private fun transformScaledD(matrix: FloatArray, vector: DoubleArray, scale: Double): DoubleArray {
-    var p = 0
-    return DoubleArray(WIDTH) {
-        var sum = 0.0
-        for (c in 0 until WIDTH) sum += vector[c] * matrix[p++].toDouble()
-        sum * scale
-    }
-}
-
-private fun transformDtoF(matrix: DoubleArray, vector: DoubleArray): FloatArray {
-    var p = 0
-    return FloatArray(WIDTH) {
-        var sum = 0.0
-        for (c in 0 until WIDTH) sum += vector[c] * matrix[p++]
-        sum.toFloat()
-    }
-}
-
 private fun computeHalfDots(
     qTable: Array<DoubleArray>,
     kTable: Array<DoubleArray>,
@@ -812,21 +675,6 @@ private fun computeHalfDots(
             for (b in 0 until VOCAB) acc[b] += qv * ki[b]
         }
         FloatArray(VOCAB) { acc[it].toFloat() }
-    }
-}
-
-private fun embedding(word: FloatArray, meaning: FloatArray, descriptors: FloatArray): Array<DoubleArray> {
-    fun column(table: FloatArray, index: Int) = DoubleArray(WIDTH) { table[it * VOCAB + index].toDouble() }
-    return Array(VOCAB) { index ->
-        val base = column(word, index)
-        val desc = column(descriptors, index)
-        var p = 0
-        for (r in 0 until WIDTH) {
-            var sum = 0.0
-            for (c in 0 until WIDTH) sum += desc[c] * meaning[p++]
-            base[r] += sum
-        }
-        base
     }
 }
 
@@ -1033,11 +881,16 @@ internal fun valueMixAdd128U8Fma(
         }
         t += 4
     }
-    while (t < curSize) {
+    if (t + 1 < curSize) {
+        val w0 = weights[t]; val w1 = weights[t + 1]
+        val v0 = vals[t]; val v1 = vals[t + 1]
+        for (i in 0 until WIDTH) out[i] = Math.fma(w1, v1[i], Math.fma(w0, v0[i], out[i]))
+        t += 2
+    }
+    if (t < curSize) {
         val w0 = weights[t]
         val v0 = vals[t]
         for (i in 0 until WIDTH) out[i] = Math.fma(w0, v0[i], out[i])
-        t++
     }
 }
 
@@ -1165,11 +1018,9 @@ internal fun matvecAddSparseRelu128(
     var count = 0
     for (c in 0 until WIDTH) {
         val hc = hidden[c]
-        if (hc > 0f) {
-            nzIdx[count] = c
-            nzVal[count] = hc
-            count++
-        }
+        nzIdx[count] = c
+        nzVal[count] = hc
+        if (hc > 0f) count++
     }
     var k = 0
     val limit8 = count - 7
@@ -1253,20 +1104,28 @@ internal fun gemmB4U2Fma(
         b += 4
     }
     while (b < count) {
-        val xb = xBatch[b]
-        val yb = yBatch[b]
-        for (r in 0 until rows) yb[r] = 0f
-        var c = 0
-        while (c < cols) {
-            val x0 = xb[c]; val x1 = xb[c + 1]; val x2 = xb[c + 2]; val x3 = xb[c + 3]
-            val c0 = wt[c]; val c1 = wt[c + 1]; val c2 = wt[c + 2]; val c3 = wt[c + 3]
-            for (r in 0 until rows) {
-                val a = Math.fma(x0, c0[r], yb[r])
-                val b2 = Math.fma(x2, c2[r], x1 * c1[r])
-                yb[r] = Math.fma(x3, c3[r], a) + b2
-            }
-            c += 4
-        }
+        gemmTailU4Fma(wt, xBatch[b], yBatch[b], cols, rows)
         b++
+    }
+}
+
+internal fun gemmTailU4Fma(
+    wt: Array<FloatArray>,
+    xb: FloatArray,
+    yb: FloatArray,
+    cols: Int,
+    rows: Int,
+) {
+    for (r in 0 until rows) yb[r] = 0f
+    var c = 0
+    while (c < cols) {
+        val x0 = xb[c]; val x1 = xb[c + 1]; val x2 = xb[c + 2]; val x3 = xb[c + 3]
+        val c0 = wt[c]; val c1 = wt[c + 1]; val c2 = wt[c + 2]; val c3 = wt[c + 3]
+        for (r in 0 until rows) {
+            val a = Math.fma(x0, c0[r], yb[r])
+            val b2 = Math.fma(x2, c2[r], x1 * c1[r])
+            yb[r] = Math.fma(x3, c3[r], a) + b2
+        }
+        c += 4
     }
 }

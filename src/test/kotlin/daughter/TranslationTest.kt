@@ -6,6 +6,7 @@ import java.util.concurrent.Callable
 import java.util.concurrent.Executors
 import kotlin.test.AfterTest
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
@@ -79,6 +80,7 @@ class TranslationTest {
     }
 
     @Test fun `batched sentence translation matches single-sentence decoding exactly`() {
+        ModelDownloader.ensureTranslation(translationDir)
         val model = MarianModel.load(translationDir.resolve("zh-en"))
         val sentences = listOf(
             "你好嗎？",
@@ -95,6 +97,58 @@ class TranslationTest {
         val expected = sentences.map { model.translateSentence(it) }
         val actual = model.translateSentences(sentences).toList()
         assertEquals(expected, actual)
+    }
+
+    @Test fun `repeated English lines retain order spacing and punctuation`() {
+        val lines = "my old cat\n\n the moon tonight \n my old cat \nDo you still remember?\nthe moon tonight"
+        assertEquals("我的老貓\n\n今晚的月亮\n我的老貓\n你還記得嗎？\n今晚的月亮", translator.toChinese(lines))
+        val repeated = "my old cat\n".repeat(300)
+        assertEquals("我的老貓\n".repeat(300).trimEnd(), translator.toChinese(repeated))
+        assertEquals("我愛你", translator.toChinese("I love you"))
+    }
+
+    @Test fun `multi-batch candidate masks and long chunks match independent decoding`() {
+        ModelDownloader.ensureTranslation(translationDir)
+        val model = MarianModel.load(translationDir.resolve("en-zh"))
+        val short = listOf("I", "my old cat", "I love you", "Do you still remember?", "the moon tonight", "", "sky")
+        val long = "moon ".repeat(128)
+        val sentences = List(35) { short[it % short.size] } + long
+        val independent = sentences.distinct().associateWith(model::translateSentence)
+        assertEquals(sentences.map(independent::getValue), model.translateSentences(sentences).toList())
+        assertEquals("我愛你", model.translateSentence("I love you"))
+    }
+
+    @Test fun `sparse projection preserves active column order for every token`() {
+        val cols = 13
+        val rows = 9
+        val weights = Array(cols) { c -> ByteArray(rows) { r -> (17 * c - 11 * r).toByte() } }
+        val hidden = Array(7) { b -> FloatArray(cols) { c ->
+            when (b) {
+                0 -> 0f
+                1 -> (c + 1).toFloat()
+                else -> ((c * b) % 9 - 5) * 0.125f
+            }
+        } }
+        val bias = FloatArray(rows) { it * 0.13f }
+        val scale = 0.17f
+        val expected = Array(hidden.size) { b ->
+            FloatArray(rows) { r ->
+                var sum = bias[r]
+                for (c in 0 until cols) if (hidden[b][c] > 0f) {
+                    sum = Math.fma(hidden[b][c] * scale, weights[c][r].toFloat(), sum)
+                }
+                sum
+            }
+        }
+        // Identical source IDs can still have different activations due to position and context.
+        for (ids in listOf(null, intArrayOf(42, 42, 42, 42, 5, 6, 7))) {
+            val actual = Array(hidden.size) { FloatArray(rows) { Float.NaN } }
+            val scratch = Array(hidden.size) { hidden[it].copyOf() }
+            marianBatchSparseReluI8(
+                weights, bias, scratch, scale, actual, hidden.size, cols, rows, IntArray(cols), FloatArray(cols), ids,
+            )
+            for (b in hidden.indices) assertContentEquals(expected[b], actual[b])
+        }
     }
 
     @Test fun `auto downloader fetches and SHA-256-verifies Daughter weights`() {

@@ -5,7 +5,6 @@ import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
-import java.util.Arrays
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -46,30 +45,30 @@ internal class MarianModel private constructor(
     private val pool = ConcurrentLinkedQueue<Workspace>()
 
     /** Translates a single sentence using greedy decoding (`beam-size: 1`). */
-    fun translateSentence(sentence: String): String {
-        val trimmed = sentence.trim()
-        if (trimmed.isEmpty()) return ""
-        val allIds = srcSpm.encode(trimmed)
-        if (allIds.size <= 1) return ""
+    fun translateSentence(sentence: String): String = translateSentences(listOf(sentence))[0]
 
-        // Match Bergamot `max-length-break: 128`: chunk very long sentences cleanly.
-        val bodyLen = allIds.size - 1 // exclude trailing EOS
-        if (bodyLen < MAX_SRC_LEN) {
-            return translateTokenChunk(allIds, allIds.size)
-        }
+    // Chunk the already tokenized input, including exactly one EOS in each <=128-token slice.
+    private fun translateLongSentence(allIds: IntArray): String {
+        val bodyLen = allIds.size - 1
         val sb = StringBuilder()
-        var offset = 0
-        val chunk = IntArray(MAX_SRC_LEN)
-        while (offset < bodyLen) {
-            val take = minOf(MAX_SRC_LEN - 1, bodyLen - offset)
-            System.arraycopy(allIds, offset, chunk, 0, take)
-            chunk[take] = EOS_ID
-            val piece = translateTokenChunk(chunk, take + 1)
-            if (piece.isNotEmpty()) {
-                if (sb.isNotEmpty()) sb.append(' ')
-                sb.append(piece)
+        val ws = borrowWorkspace()
+        try {
+            var offset = 0
+            while (offset < bodyLen) {
+                val take = minOf(MAX_SRC_LEN - 1, bodyLen - offset)
+                val chunk = allIds.copyOfRange(offset, offset + take + 1)
+                chunk[take] = EOS_ID
+                val result = arrayOf("")
+                ws.runBatch(arrayOf(chunk), 1, intArrayOf(0), result)
+                val piece = result[0]
+                if (piece.isNotEmpty()) {
+                    if (sb.isNotEmpty()) sb.append(' ')
+                    sb.append(piece)
+                }
+                offset += take
             }
-            offset += take
+        } finally {
+            returnWorkspace(ws)
         }
         return sb.toString()
     }
@@ -82,10 +81,6 @@ internal class MarianModel private constructor(
         val n = sentences.size
         val results = Array(n) { "" }
         if (n == 0) return results
-        if (n == 1) {
-            results[0] = translateSentence(sentences[0])
-            return results
-        }
 
         val encoded = arrayOfNulls<IntArray>(n)
         val batchable = IntArray(n)
@@ -100,7 +95,7 @@ internal class MarianModel private constructor(
                 encoded[i] = allIds
                 batchable[batchableCount++] = i
             } else {
-                results[i] = translateSentence(trimmed)
+                results[i] = translateLongSentence(allIds)
             }
         }
         if (batchableCount == 0) return results
@@ -135,26 +130,12 @@ internal class MarianModel private constructor(
                     bCount++
                     idx++
                 }
-                if (bCount == 1) {
-                    val ids = bIds[0]!!
-                    results[bOrig[0]] = ws.runSingle(ids, ids.size)
-                } else {
-                    ws.runBatch(bIds, bCount, bOrig, results)
-                }
+                ws.runBatch(bIds, bCount, bOrig, results)
             }
         } finally {
             returnWorkspace(ws)
         }
         return results
-    }
-
-    private fun translateTokenChunk(srcIds: IntArray, srcLen: Int): String {
-        val ws = borrowWorkspace()
-        try {
-            return ws.runSingle(srcIds, srcLen)
-        } finally {
-            returnWorkspace(ws)
-        }
     }
 
     private fun borrowWorkspace(): Workspace =
@@ -251,10 +232,7 @@ internal class MarianModel private constructor(
         private val scores = FloatArray(MAX_SRC_LEN)
         private val attnW = FloatArray(MAX_SRC_LEN)
         private val nzIdx = IntArray(FFN_DIM)
-        private val nzV0 = FloatArray(FFN_DIM)
-        private val nzV1 = FloatArray(FFN_DIM)
-        private val nzV2 = FloatArray(FFN_DIM)
-        private val nzV3 = FloatArray(FFN_DIM)
+        private val nzVal = FloatArray(FFN_DIM)
 
         // Batch metadata
         private val srcOffs = IntArray(MAX_BATCH)
@@ -265,17 +243,29 @@ internal class MarianModel private constructor(
 
         // Shortlist deduplication & native int8 gathered output projection [DIM][candCount].
         // Entries [0 until firstLimit] are static across all sentences and populated once!
-        private val seenStamp = IntArray(vocabSize)
-        private val seenPos = IntArray(vocabSize)
-        private var stamp = 0
-        private var candCap = maxOf(1024, firstLimit + 512)
+        private val candidateIndex = IntArray(vocabSize) { -1 }
+        private var candCap = minOf(vocabSize, maxOf(1024, firstLimit + 512))
         private var candIds = IntArray(candCap)
         private var candMask = IntArray(candCap)
         private var candBias = FloatArray(candCap)
         private var candLogitsBatch = Array(MAX_BATCH) { FloatArray(candCap) }
         private var candWT = Array(DIM) { ByteArray(candCap) }
 
+        // Up to the first cross-attention, decoder step zero depends only on the model.
+        // Its input is posEnc[0] and its recurrent state starts at zero.
+        private val initialY = posEnc[0].copyOf()
+        private val initialState = FloatArray(DIM)
+        private val initialQuery = FloatArray(DIM)
+
         init {
+            val layer = decLayers[0]
+            val rnn = rnnOutBatch[0]
+            marianMatvecI8U2(layer.rnnWWf, initialY, rnn, DIM, 2 * DIM)
+            applySsruStep(rnn, layer.rnnBf, layer.rnnWScale, layer.rnnWfScale, initialState, initialY)
+            layerNormInPlace(initialY, layer.rnnLnScale, layer.rnnLnBias)
+            scaleVec(initialY, yScaledBatch[0], DIM, layer.ctxQScale)
+            marianMatvecBiasI8U2(layer.ctxWq, layer.ctxBq, yScaledBatch[0], initialQuery, DIM, DIM)
+
             val decBytes = decEmbBytes
             for (v in 0 until firstLimit) {
                 candIds[v] = v
@@ -285,111 +275,66 @@ internal class MarianModel private constructor(
             gatherEmbBytes(decBytes, candIds, candWT, 0, firstLimit)
         }
 
+        // A workspace can serve several batches in one request. Record the largest slices
+        // before writing them so even an exceptional return wipes all touched rows.
+        private var usedSrc = 0
+        private var usedBatch = 0
+        private var usedCandidates = firstLimit
+
         fun clear() {
-            for (b in 0 until MAX_BATCH) {
-                for (l in 0 until DEC_DEPTH) Arrays.fill(states[b][l], 0f)
-                Arrays.fill(outIdsBatch[b], 0)
-                Arrays.fill(yBatch[b], 0f)
-                Arrays.fill(yScaledBatch[b], 0f)
-                Arrays.fill(candLogitsBatch[b], 0f)
+            for (t in 0 until usedSrc) {
+                encX[t].fill(0f)
+                encScaled[t].fill(0f)
+                encQkv[t].fill(0f)
+                encCtx[t].fill(0f)
+                encOut[t].fill(0f)
+                encFfn[t].fill(0f)
+                for (layer in crossKv) layer[t].fill(0f)
             }
-            if (candCap > firstLimit) {
-                Arrays.fill(candIds, firstLimit, candCap, 0)
-                Arrays.fill(candMask, firstLimit, candCap, 0)
+            for (b in 0 until usedBatch) {
+                for (layer in states[b]) layer.fill(0f)
+                outIdsBatch[b].fill(0)
+                yBatch[b].fill(0f)
+                yScaledBatch[b].fill(0f)
+                rnnOutBatch[b].fill(0f)
+                decQBatch[b].fill(0f)
+                decCtxBatch[b].fill(0f)
+                decTmpBatch[b].fill(0f)
+                decFfnBatch[b].fill(0f)
+                candLogitsBatch[b].fill(0f, 0, usedCandidates)
             }
+            gateBuf.fill(0f)
+            negAbsGate.fill(0f)
+            expPow2.fill(0)
+            expPoly.fill(0f)
+            expOut.fill(0f)
+            scores.fill(0f)
+            attnW.fill(0f)
+            nzIdx.fill(0)
+            nzVal.fill(0f)
+            srcOffs.fill(0)
+            srcLens.fill(0)
+            maxStepArr.fill(0)
+            outLens.fill(0)
+            activeSlots.fill(0)
+            candIds.fill(0, firstLimit, usedCandidates)
+            candMask.fill(0, firstLimit, usedCandidates)
+            candBias.fill(0f, firstLimit, usedCandidates)
+            for (row in candWT) row.fill(0, firstLimit, usedCandidates)
+            usedSrc = 0
+            usedBatch = 0
+            usedCandidates = firstLimit
         }
 
-        private fun ensureCandCapacity(cap: Int) {
-            if (candCap < cap) {
-                val newCap = maxOf(cap, candCap * 2)
-                candIds = candIds.copyOf(newCap)
-                candMask = candMask.copyOf(newCap)
-                candBias = candBias.copyOf(newCap)
-                candLogitsBatch = Array(MAX_BATCH) { FloatArray(newCap) }
-                candWT = Array(DIM) { d -> candWT[d].copyOf(newCap) }
-                candCap = newCap
-            }
-        }
-
-        fun runSingle(srcIds: IntArray, srcLen: Int): String {
-            srcOffs[0] = 0
-            srcLens[0] = srcLen
-            encodePacked(srcIds, 0, srcLen)
-            runEncoderLayers(1, srcLen)
-
-            val candCount = buildSingleShortlist(srcIds, srcLen)
-            val cIds = candIds
-            val cBias = candBias
-            val cWT = candWT
-            for (k in firstLimit until candCount) cBias[k] = outBias[cIds[k]]
-            gatherEmbBytes(decEmbBytes, cIds, cWT, firstLimit, candCount)
-
-            val y = yBatch[0]
-            val yScaled = yScaledBatch[0]
-            val rnnOut = rnnOutBatch[0]
-            val decQ = decQBatch[0]
-            val decCtx = decCtxBatch[0]
-            val decTmp = decTmpBatch[0]
-            val decFfn = decFfnBatch[0]
-            val candLogits = candLogitsBatch[0]
-            val outIds = outIdsBatch[0]
-            val stArr = states[0]
-
-            for (l in 0 until DEC_DEPTH) Arrays.fill(stArr[l], 0f)
-            val maxSteps = minOf(MAX_DEC_LEN, (srcLen * MAX_LEN_FACTOR).toInt() + 1)
-            var outLen = 0
-            val decBytes = decEmbBytes
-            val decInScale = decEmbInputScale
-            val decInvQ = decEmbInvQ
-
-            for (step in 0 until maxSteps) {
-                val pe = posEnc[step]
-                if (step == 0) {
-                    System.arraycopy(pe, 0, y, 0, DIM)
-                } else {
-                    val base = outIds[step - 1] * DIM
-                    for (d in 0 until DIM) y[d] = Math.fma(decBytes[base + d].toFloat(), decInScale, pe[d])
-                }
-
-                for (l in 0 until DEC_DEPTH) {
-                    val dl = decLayers[l]
-                    marianMatvecI8U2(dl.rnnWWf, y, rnnOut, DIM, 2 * DIM)
-                    applySsruStep(rnnOut, dl.rnnBf, dl.rnnWScale, dl.rnnWfScale, stArr[l], y)
-                    layerNormInPlace(y, dl.rnnLnScale, dl.rnnLnBias)
-
-                    scaleVec(y, yScaled, DIM, dl.ctxQScale)
-                    marianMatvecBiasI8U2(dl.ctxWq, dl.ctxBq, yScaled, decQ, DIM, DIM)
-                    crossAttention(crossKv[l], 0, srcLen, decQ, decCtx)
-
-                    scaleVec(decCtx, yScaled, DIM, dl.ctxOScale)
-                    marianMatvecBiasI8U2(dl.ctxWo, dl.ctxBo, yScaled, decTmp, DIM, DIM)
-                    for (d in 0 until DIM) y[d] += decTmp[d]
-                    layerNormInPlace(y, dl.ctxLnScale, dl.ctxLnBias)
-
-                    scaleVec(y, yScaled, DIM, dl.ffn1Scale)
-                    marianMatvecBiasI8U2(dl.ffnW1, dl.ffnB1, yScaled, decFfn, DIM, FFN_DIM)
-                    System.arraycopy(dl.ffnB2, 0, decTmp, 0, DIM)
-                    marianMatvecAddSparseReluI8(dl.ffnW2, decFfn, dl.ffn2Scale, decTmp, FFN_DIM, DIM, nzIdx, nzV0)
-                    for (d in 0 until DIM) y[d] += decTmp[d]
-                    layerNormInPlace(y, dl.ffnLnScale, dl.ffnLnBias)
-                }
-
-                scaleVec(y, yScaled, DIM, decInvQ)
-                marianMatvecBiasI8U2(cWT, cBias, yScaled, candLogits, DIM, candCount)
-                var bestIdx = 0
-                var bestVal = candLogits[0]
-                for (k in 1 until candCount) {
-                    val v = candLogits[k]
-                    if (v > bestVal) {
-                        bestVal = v
-                        bestIdx = k
-                    }
-                }
-                val bestWord = cIds[bestIdx]
-                if (bestWord == EOS_ID) break
-                outIds[outLen++] = bestWord
-            }
-            return trgSpm.decode(outIds, outLen).trim()
+        private fun growShortlist() {
+            // Called only for a new valid token. Even a dense lexicon cannot exceed the vocabulary.
+            val newCap = minOf(vocabSize, candCap * 2)
+            candIds = candIds.copyOf(newCap)
+            candMask = candMask.copyOf(newCap)
+            candBias = candBias.copyOf(newCap)
+            candLogitsBatch = Array(MAX_BATCH) { FloatArray(newCap) }
+            candWT = Array(DIM) { d -> candWT[d].copyOf(newCap) }
+            candCap = newCap
         }
 
         fun runBatch(
@@ -399,20 +344,22 @@ internal class MarianModel private constructor(
             results: Array<String>,
         ) {
             // 1. Pack source embeddings for all sentences in the batch (each with its own posEnc 0..len-1)
+            usedBatch = maxOf(usedBatch, batchCount)
             var totalSrc = 0
             for (s in 0 until batchCount) {
                 val ids = batchIds[s]!!
                 val len = ids.size
                 srcOffs[s] = totalSrc
                 srcLens[s] = len
+                usedSrc = maxOf(usedSrc, totalSrc + len)
                 encodePacked(ids, totalSrc, len)
                 totalSrc += len
             }
 
             // 2. Run batched 6-layer Encoder + 4-layer cross-KV precomputation (isolated self-attention per sentence)
-            runEncoderLayers(batchCount, totalSrc)
+            runEncoderLayers(batchCount, totalSrc, if (batchCount == 1) batchIds[0] else null)
 
-            // 3. Build union lexical shortlist with per-sentence 4-bit candidate mask
+            // 3. Build union lexical shortlist with per-sentence candidate mask
             val candCount = buildBatchShortlist(batchIds, batchCount)
             val cIds = candIds
             val cMask = candMask
@@ -425,7 +372,8 @@ internal class MarianModel private constructor(
             var activeCount = batchCount
             var globalMaxSteps = 0
             for (s in 0 until batchCount) {
-                for (l in 0 until DEC_DEPTH) Arrays.fill(states[s][l], 0f)
+                initialState.copyInto(states[s][0])
+                for (l in 1 until DEC_DEPTH) states[s][l].fill(0f)
                 outLens[s] = 0
                 activeSlots[s] = s
                 val ms = minOf(MAX_DEC_LEN, (srcLens[s] * MAX_LEN_FACTOR).toInt() + 1)
@@ -444,7 +392,7 @@ internal class MarianModel private constructor(
                     val orig = activeSlots[a]
                     val y = yBatch[a]
                     if (step == 0) {
-                        System.arraycopy(pe, 0, y, 0, DIM)
+                        initialY.copyInto(y)
                     } else {
                         val base = outIdsBatch[orig][step - 1] * DIM
                         for (d in 0 until DIM) y[d] = Math.fma(decBytes[base + d].toFloat(), decInScale, pe[d])
@@ -453,22 +401,25 @@ internal class MarianModel private constructor(
 
                 for (l in 0 until DEC_DEPTH) {
                     val dl = decLayers[l]
-                    // 4a. SSRU
-                    marianGemmI8(dl.rnnWWf, yBatch, rnnOutBatch, activeCount, DIM, 2 * DIM)
-                    for (a in 0 until activeCount) {
-                        val orig = activeSlots[a]
-                        val y = yBatch[a]
-                        applySsruStep(rnnOutBatch[a], dl.rnnBf, dl.rnnWScale, dl.rnnWfScale, states[orig][l], y)
-                        layerNormInPlace(y, dl.rnnLnScale, dl.rnnLnBias)
+                    val initial = step == 0 && l == 0
+                    if (!initial) {
+                        marianGemmI8(dl.rnnWWf, yBatch, rnnOutBatch, activeCount, DIM, 2 * DIM)
+                        for (a in 0 until activeCount) {
+                            val orig = activeSlots[a]
+                            val y = yBatch[a]
+                            applySsruStep(rnnOutBatch[a], dl.rnnBf, dl.rnnWScale, dl.rnnWfScale, states[orig][l], y)
+                            layerNormInPlace(y, dl.rnnLnScale, dl.rnnLnBias)
+                        }
+                        scaleBatch(yBatch, yScaledBatch, activeCount, DIM, dl.ctxQScale)
+                        marianGemmBiasI8(dl.ctxWq, dl.ctxBq, yScaledBatch, decQBatch, activeCount, DIM, DIM)
                     }
 
-                    // 4b. Cross-attention
-                    scaleBatch(yBatch, yScaledBatch, activeCount, DIM, dl.ctxQScale)
-                    marianGemmBiasI8(dl.ctxWq, dl.ctxBq, yScaledBatch, decQBatch, activeCount, DIM, DIM)
+                    // Every sentence still attends only to its own encoder slice.
                     val ckv = crossKv[l]
                     for (a in 0 until activeCount) {
                         val orig = activeSlots[a]
-                        crossAttention(ckv, srcOffs[orig], srcLens[orig], decQBatch[a], decCtxBatch[a])
+                        val query = if (initial) initialQuery else decQBatch[a]
+                        crossAttention(ckv, srcOffs[orig], srcLens[orig], query, decCtxBatch[a])
                     }
                     scaleBatch(decCtxBatch, yScaledBatch, activeCount, DIM, dl.ctxOScale)
                     marianGemmBiasI8(dl.ctxWo, dl.ctxBo, yScaledBatch, decTmpBatch, activeCount, DIM, DIM)
@@ -484,7 +435,7 @@ internal class MarianModel private constructor(
                     marianGemmBiasI8(dl.ffnW1, dl.ffnB1, yScaledBatch, decFfnBatch, activeCount, DIM, FFN_DIM)
                     marianBatchSparseReluI8(
                         dl.ffnW2, dl.ffnB2, decFfnBatch, dl.ffn2Scale, decTmpBatch, activeCount, FFN_DIM, DIM,
-                        nzIdx, nzV0, nzV1, nzV2, nzV3,
+                        nzIdx, nzVal,
                     )
                     for (a in 0 until activeCount) {
                         val y = yBatch[a]
@@ -555,7 +506,7 @@ internal class MarianModel private constructor(
             }
         }
 
-        private fun runEncoderLayers(sentCount: Int, totalSrc: Int) {
+        private fun runEncoderLayers(sentCount: Int, totalSrc: Int, singleSource: IntArray?) {
             for (l in 0 until ENC_DEPTH) {
                 val layer = encLayers[l]
                 marianGemmI8(layer.qkvW, encX, encQkv, totalSrc, DIM, 3 * DIM)
@@ -628,7 +579,7 @@ internal class MarianModel private constructor(
                 marianGemmBiasI8(layer.ffnW1, layer.ffnB1, encScaled, encFfn, totalSrc, DIM, FFN_DIM)
                 marianBatchSparseReluI8(
                     layer.ffnW2, layer.ffnB2, encFfn, layer.ffn2Scale, encOut, totalSrc, FFN_DIM, DIM,
-                    nzIdx, nzV0, nzV1, nzV2, nzV3,
+                    nzIdx, nzVal, singleSource,
                 )
                 for (t in 0 until totalSrc) {
                     val xRow = encX[t]
@@ -717,71 +668,35 @@ internal class MarianModel private constructor(
             }
         }
 
-        private fun nextStamp(): Int {
-            val cur = ++stamp
-            if (cur == Int.MAX_VALUE) {
-                Arrays.fill(seenStamp, 0)
-                stamp = 1
-                return 1
-            }
-            return cur
-        }
-
-        private fun buildSingleShortlist(srcIds: IntArray, srcLen: Int): Int {
-            val curStamp = nextStamp()
-            var count = firstLimit
-            ensureCandCapacity(firstLimit + srcLen * 64)
-            val maxSrc = lexOffsets.size - 1
-            for (t in 0 until srcLen) {
-                val sid = srcIds[t]
-                if (sid in 0 until maxSrc) {
-                    val start = lexOffsets[sid]
-                    val end = lexOffsets[sid + 1]
-                    if (count + (end - start) > candCap) ensureCandCapacity(count + (end - start))
-                    for (p in start until end) {
-                        val tid = lexIndices[p]
-                        if (tid in firstLimit until vocabSize && seenStamp[tid] != curStamp) {
-                            seenStamp[tid] = curStamp
-                            candIds[count++] = tid
-                        }
-                    }
-                }
-            }
-            return count
-        }
-
         private fun buildBatchShortlist(batchIds: Array<IntArray?>, batchCount: Int): Int {
-            val curStamp = nextStamp()
             var count = firstLimit
-            val maxSrc = lexOffsets.size - 1
-            for (s in 0 until batchCount) {
-                val ids = batchIds[s]!!
-                val bit = 1 shl s
-                for (t in ids.indices) {
-                    val sid = ids[t]
-                    if (sid in 0 until maxSrc) {
-                        val start = lexOffsets[sid]
-                        val end = lexOffsets[sid + 1]
-                        if (count + (end - start) > candCap) ensureCandCapacity(count + (end - start))
-                        for (p in start until end) {
+            try {
+                for (s in 0 until batchCount) {
+                    val bit = 1 shl s
+                    for (sid in batchIds[s]!!) {
+                        if (sid !in 0 until lexOffsets.lastIndex) continue
+                        for (p in lexOffsets[sid] until lexOffsets[sid + 1]) {
                             val tid = lexIndices[p]
-                            if (tid in firstLimit until vocabSize) {
-                                if (seenStamp[tid] != curStamp) {
-                                    seenStamp[tid] = curStamp
-                                    seenPos[tid] = count
-                                    candIds[count] = tid
-                                    candMask[count] = bit
-                                    count++
-                                } else {
-                                    val pos = seenPos[tid]
-                                    candMask[pos] = candMask[pos] or bit
-                                }
+                            if (tid !in firstLimit until vocabSize) continue
+                            val pos = candidateIndex[tid]
+                            if (pos >= 0) {
+                                candMask[pos] = candMask[pos] or bit
+                            } else {
+                                if (count == candCap) growShortlist()
+                                candIds[count] = tid
+                                candMask[count] = bit
+                                candidateIndex[tid] = count
+                                count++
                             }
                         }
                     }
                 }
+                return count
+            } finally {
+                // Reset only the visited IDs before another batch can reuse the index.
+                for (k in firstLimit until count) candidateIndex[candIds[k]] = -1
+                usedCandidates = maxOf(usedCandidates, count)
             }
-            return count
         }
     }
 
@@ -1257,11 +1172,10 @@ internal fun marianMatvecAddSparseReluI8(
     var count = 0
     for (c in 0 until cols) {
         val hc = hidden[c]
-        if (hc > 0f) {
-            nzIdx[count] = c
-            nzVal[count] = hc * scale
-            count++
-        }
+        // Nonpositive entries leave the write cursor in place for the next column.
+        nzIdx[count] = c
+        nzVal[count] = hc * scale
+        if (hc > 0f) count++
     }
     var k = 0
     val limit2 = count - 1
@@ -1278,7 +1192,11 @@ internal fun marianMatvecAddSparseReluI8(
     }
 }
 
-/** Batched sparse ReLU FFN2 (`y[b] = bias + ReLU(hidden[b]) * scale * wt`), reading each active column once per 4 tokens. */
+/**
+ * Compact each token independently unless four consecutive source IDs match. This avoids
+ * zero-coefficient FMAs when masks differ. The repeated-token path consumes its hidden
+ * scratch rows in place. Both paths accumulate each token's positive columns in source order.
+ */
 internal fun marianBatchSparseReluI8(
     wt: Array<ByteArray>,
     bias: FloatArray,
@@ -1289,37 +1207,31 @@ internal fun marianBatchSparseReluI8(
     cols: Int,
     rows: Int,
     nzIdx: IntArray,
-    nzV0: FloatArray,
-    nzV1: FloatArray,
-    nzV2: FloatArray,
-    nzV3: FloatArray,
+    nzVal: FloatArray,
+    singleSource: IntArray? = null,
 ) {
     var b = 0
-    val limit4 = count - 3
-    while (b < limit4) {
-        marianSparseReluI8B4(
-            wt, bias, hBatch[b], hBatch[b + 1], hBatch[b + 2], hBatch[b + 3], scale,
-            yBatch[b], yBatch[b + 1], yBatch[b + 2], yBatch[b + 3], cols, rows, nzIdx, nzV0, nzV1, nzV2, nzV3,
-        )
-        b += 4
-    }
-    when (count - b) {
-        3 -> marianSparseReluI8B3(
-            wt, bias, hBatch[b], hBatch[b + 1], hBatch[b + 2], scale,
-            yBatch[b], yBatch[b + 1], yBatch[b + 2], cols, rows, nzIdx, nzV0, nzV1, nzV2,
-        )
-        2 -> marianSparseReluI8B2(
-            wt, bias, hBatch[b], hBatch[b + 1], scale,
-            yBatch[b], yBatch[b + 1], cols, rows, nzIdx, nzV0, nzV1,
-        )
-        1 -> {
-            val yb = yBatch[b]
-            System.arraycopy(bias, 0, yb, 0, rows)
-            marianMatvecAddSparseReluI8(wt, hBatch[b], scale, yb, cols, rows, nzIdx, nzV0)
+    while (b < count) {
+        // Runs of identical source tokens tend to share most of their positive columns.
+        // Positions may still differ, so use the union and each token's own coefficients.
+        if (singleSource != null && b + 3 < count && singleSource[b] == singleSource[b + 1] &&
+            singleSource[b] == singleSource[b + 2] && singleSource[b] == singleSource[b + 3]
+        ) {
+            marianSparseReluI8B4(
+                wt, bias, hBatch[b], hBatch[b + 1], hBatch[b + 2], hBatch[b + 3], scale,
+                yBatch[b], yBatch[b + 1], yBatch[b + 2], yBatch[b + 3], cols, rows, nzIdx,
+            )
+            b += 4
+        } else {
+            val y = yBatch[b]
+            System.arraycopy(bias, 0, y, 0, rows)
+            marianMatvecAddSparseReluI8(wt, hBatch[b], scale, y, cols, rows, nzIdx, nzVal)
+            b++
         }
     }
 }
 
+// These FFN scratch rows are dead after projection. Compact into their already-read prefixes.
 internal fun marianSparseReluI8B4(
     wt: Array<ByteArray>,
     bias: FloatArray,
@@ -1329,17 +1241,16 @@ internal fun marianSparseReluI8B4(
     cols: Int,
     rows: Int,
     nzIdx: IntArray,
-    v0: FloatArray, v1: FloatArray, v2: FloatArray, v3: FloatArray,
 ) {
     var cnt = 0
     for (c in 0 until cols) {
         val a0 = h0[c]; val a1 = h1[c]; val a2 = h2[c]; val a3 = h3[c]
         if (a0 > 0f || a1 > 0f || a2 > 0f || a3 > 0f) {
             nzIdx[cnt] = c
-            v0[cnt] = if (a0 > 0f) a0 * scale else 0f
-            v1[cnt] = if (a1 > 0f) a1 * scale else 0f
-            v2[cnt] = if (a2 > 0f) a2 * scale else 0f
-            v3[cnt] = if (a3 > 0f) a3 * scale else 0f
+            h0[cnt] = if (a0 > 0f) a0 * scale else 0f
+            h1[cnt] = if (a1 > 0f) a1 * scale else 0f
+            h2[cnt] = if (a2 > 0f) a2 * scale else 0f
+            h3[cnt] = if (a3 > 0f) a3 * scale else 0f
             cnt++
         }
     }
@@ -1350,8 +1261,8 @@ internal fun marianSparseReluI8B4(
     var k = 0
     val lim2 = cnt - 1
     while (k < lim2) {
-        val a0 = v0[k]; val a1 = v1[k]; val a2 = v2[k]; val a3 = v3[k]
-        val b0 = v0[k + 1]; val b1 = v1[k + 1]; val b2 = v2[k + 1]; val b3 = v3[k + 1]
+        val a0 = h0[k]; val a1 = h1[k]; val a2 = h2[k]; val a3 = h3[k]
+        val b0 = h0[k + 1]; val b1 = h1[k + 1]; val b2 = h2[k + 1]; val b3 = h3[k + 1]
         val w0 = wt[nzIdx[k]]; val w1 = wt[nzIdx[k + 1]]
         for (r in 0 until rows) {
             val u = w0[r].toFloat()
@@ -1364,7 +1275,7 @@ internal fun marianSparseReluI8B4(
         k += 2
     }
     if (k < cnt) {
-        val a0 = v0[k]; val a1 = v1[k]; val a2 = v2[k]; val a3 = v3[k]
+        val a0 = h0[k]; val a1 = h1[k]; val a2 = h2[k]; val a3 = h3[k]
         val w0 = wt[nzIdx[k]]
         for (r in 0 until rows) {
             val u = w0[r].toFloat()
@@ -1372,106 +1283,6 @@ internal fun marianSparseReluI8B4(
             y1[r] = Math.fma(a1, u, y1[r])
             y2[r] = Math.fma(a2, u, y2[r])
             y3[r] = Math.fma(a3, u, y3[r])
-        }
-    }
-}
-
-internal fun marianSparseReluI8B3(
-    wt: Array<ByteArray>,
-    bias: FloatArray,
-    h0: FloatArray, h1: FloatArray, h2: FloatArray,
-    scale: Float,
-    y0: FloatArray, y1: FloatArray, y2: FloatArray,
-    cols: Int,
-    rows: Int,
-    nzIdx: IntArray,
-    v0: FloatArray, v1: FloatArray, v2: FloatArray,
-) {
-    var cnt = 0
-    for (c in 0 until cols) {
-        val a0 = h0[c]; val a1 = h1[c]; val a2 = h2[c]
-        if (a0 > 0f || a1 > 0f || a2 > 0f) {
-            nzIdx[cnt] = c
-            v0[cnt] = if (a0 > 0f) a0 * scale else 0f
-            v1[cnt] = if (a1 > 0f) a1 * scale else 0f
-            v2[cnt] = if (a2 > 0f) a2 * scale else 0f
-            cnt++
-        }
-    }
-    System.arraycopy(bias, 0, y0, 0, rows)
-    System.arraycopy(bias, 0, y1, 0, rows)
-    System.arraycopy(bias, 0, y2, 0, rows)
-    var k = 0
-    val lim2 = cnt - 1
-    while (k < lim2) {
-        val a0 = v0[k]; val a1 = v1[k]; val a2 = v2[k]
-        val b0 = v0[k + 1]; val b1 = v1[k + 1]; val b2 = v2[k + 1]
-        val w0 = wt[nzIdx[k]]; val w1 = wt[nzIdx[k + 1]]
-        for (r in 0 until rows) {
-            val u = w0[r].toFloat()
-            val v = w1[r].toFloat()
-            y0[r] = Math.fma(b0, v, Math.fma(a0, u, y0[r]))
-            y1[r] = Math.fma(b1, v, Math.fma(a1, u, y1[r]))
-            y2[r] = Math.fma(b2, v, Math.fma(a2, u, y2[r]))
-        }
-        k += 2
-    }
-    if (k < cnt) {
-        val a0 = v0[k]; val a1 = v1[k]; val a2 = v2[k]
-        val w0 = wt[nzIdx[k]]
-        for (r in 0 until rows) {
-            val u = w0[r].toFloat()
-            y0[r] = Math.fma(a0, u, y0[r])
-            y1[r] = Math.fma(a1, u, y1[r])
-            y2[r] = Math.fma(a2, u, y2[r])
-        }
-    }
-}
-
-internal fun marianSparseReluI8B2(
-    wt: Array<ByteArray>,
-    bias: FloatArray,
-    h0: FloatArray, h1: FloatArray,
-    scale: Float,
-    y0: FloatArray, y1: FloatArray,
-    cols: Int,
-    rows: Int,
-    nzIdx: IntArray,
-    v0: FloatArray, v1: FloatArray,
-) {
-    var cnt = 0
-    for (c in 0 until cols) {
-        val a0 = h0[c]; val a1 = h1[c]
-        if (a0 > 0f || a1 > 0f) {
-            nzIdx[cnt] = c
-            v0[cnt] = if (a0 > 0f) a0 * scale else 0f
-            v1[cnt] = if (a1 > 0f) a1 * scale else 0f
-            cnt++
-        }
-    }
-    System.arraycopy(bias, 0, y0, 0, rows)
-    System.arraycopy(bias, 0, y1, 0, rows)
-    var k = 0
-    val lim2 = cnt - 1
-    while (k < lim2) {
-        val a0 = v0[k]; val a1 = v1[k]
-        val b0 = v0[k + 1]; val b1 = v1[k + 1]
-        val w0 = wt[nzIdx[k]]; val w1 = wt[nzIdx[k + 1]]
-        for (r in 0 until rows) {
-            val u = w0[r].toFloat()
-            val v = w1[r].toFloat()
-            y0[r] = Math.fma(b0, v, Math.fma(a0, u, y0[r]))
-            y1[r] = Math.fma(b1, v, Math.fma(a1, u, y1[r]))
-        }
-        k += 2
-    }
-    if (k < cnt) {
-        val a0 = v0[k]; val a1 = v1[k]
-        val w0 = wt[nzIdx[k]]
-        for (r in 0 until rows) {
-            val u = w0[r].toFloat()
-            y0[r] = Math.fma(a0, u, y0[r])
-            y1[r] = Math.fma(a1, u, y1[r])
         }
     }
 }
