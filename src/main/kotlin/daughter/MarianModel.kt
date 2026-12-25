@@ -395,7 +395,7 @@ internal class MarianModel private constructor(
                         initialY.copyInto(y)
                     } else {
                         val base = outIdsBatch[orig][step - 1] * DIM
-                        for (d in 0 until DIM) y[d] = Math.fma(decBytes[base + d].toFloat(), decInScale, pe[d])
+                        for (d in 0 until DIM) y[d] = decBytes[base + d].toFloat() * decInScale + pe[d]
                     }
                 }
 
@@ -501,7 +501,7 @@ internal class MarianModel private constructor(
                 val dst = encX[dstOff + t]
                 val pe = posEnc[t]
                 for (d in 0 until DIM) {
-                    dst[d] = Math.fma(embBytes[base + d].toFloat(), embScale, pe[d])
+                    dst[d] = embBytes[base + d].toFloat() * embScale + pe[d]
                 }
             }
         }
@@ -516,9 +516,9 @@ internal class MarianModel private constructor(
                 val qkvB = layer.qkvB
                 for (t in 0 until totalSrc) {
                     val row = encQkv[t]
-                    for (d in 0 until DIM) row[d] = Math.fma(row[d], qSc, qkvB[d])
-                    for (d in DIM until 2 * DIM) row[d] = Math.fma(row[d], kSc, qkvB[d])
-                    for (d in 2 * DIM until 3 * DIM) row[d] = Math.fma(row[d], vSc, qkvB[d])
+                    for (d in 0 until DIM) row[d] = row[d] * qSc + qkvB[d]
+                    for (d in DIM until 2 * DIM) row[d] = row[d] * kSc + qkvB[d]
+                    for (d in 2 * DIM until 3 * DIM) row[d] = row[d] * vSc + qkvB[d]
                 }
 
                 // 8-head self-attention isolated to each sentence's own token slice
@@ -540,10 +540,10 @@ internal class MarianModel private constructor(
                                 var d0 = 0f; var d1 = 0f; var d2 = 0f; var d3 = 0f
                                 var d = 0
                                 while (d < HEAD_DIM) {
-                                    d0 = Math.fma(qRow[hOff + d], kRow[kBase + d], d0)
-                                    d1 = Math.fma(qRow[hOff + d + 1], kRow[kBase + d + 1], d1)
-                                    d2 = Math.fma(qRow[hOff + d + 2], kRow[kBase + d + 2], d2)
-                                    d3 = Math.fma(qRow[hOff + d + 3], kRow[kBase + d + 3], d3)
+                                    d0 += qRow[hOff + d] * kRow[kBase + d]
+                                    d1 += qRow[hOff + d + 1] * kRow[kBase + d + 1]
+                                    d2 += qRow[hOff + d + 2] * kRow[kBase + d + 2]
+                                    d3 += qRow[hOff + d + 3] * kRow[kBase + d + 3]
                                     d += 4
                                 }
                                 val dot = (d0 + d1) + (d2 + d3)
@@ -557,7 +557,7 @@ internal class MarianModel private constructor(
                                 val w = attnW[s]
                                 val vRow = encQkv[off + s]
                                 for (d in 0 until HEAD_DIM) {
-                                    cRow[hOff + d] = Math.fma(w, vRow[vBase + d], cRow[hOff + d])
+                                    cRow[hOff + d] += w * vRow[vBase + d]
                                 }
                             }
                         }
@@ -599,8 +599,8 @@ internal class MarianModel private constructor(
                 val kvB = dl.ctxKvB
                 for (t in 0 until totalSrc) {
                     val row = ckv[t]
-                    for (d in 0 until DIM) row[d] = Math.fma(row[d], kSc, kvB[d])
-                    for (d in DIM until 2 * DIM) row[d] = Math.fma(row[d], vSc, kvB[d])
+                    for (d in 0 until DIM) row[d] = row[d] * kSc + kvB[d]
+                    for (d in DIM until 2 * DIM) row[d] = row[d] * vSc + kvB[d]
                 }
             }
         }
@@ -614,7 +614,7 @@ internal class MarianModel private constructor(
             y: FloatArray,
         ) {
             for (d in 0 until DIM) {
-                val g = Math.fma(rnnOut[DIM + d], wfSc, bf[d])
+                val g = rnnOut[DIM + d] * wfSc + bf[d]
                 gateBuf[d] = g
                 negAbsGate[d] = -Math.abs(g)
             }
@@ -623,7 +623,7 @@ internal class MarianModel private constructor(
                 val e = expOut[d]
                 val inv = 1.0f / (1.0f + e)
                 val fg = if (gateBuf[d] >= 0f) inv else e * inv
-                val c = Math.fma(fg, st[d], (1.0f - fg) * (rnnOut[d] * wSc))
+                val c = fg * st[d] + (1.0f - fg) * (rnnOut[d] * wSc)
                 st[d] = c
                 if (c > 0f) y[d] += c
             }
@@ -645,10 +645,10 @@ internal class MarianModel private constructor(
                     var d0 = 0f; var d1 = 0f; var d2 = 0f; var d3 = 0f
                     var d = 0
                     while (d < HEAD_DIM) {
-                        d0 = Math.fma(decQ[hOff + d], kvRow[hOff + d], d0)
-                        d1 = Math.fma(decQ[hOff + d + 1], kvRow[hOff + d + 1], d1)
-                        d2 = Math.fma(decQ[hOff + d + 2], kvRow[hOff + d + 2], d2)
-                        d3 = Math.fma(decQ[hOff + d + 3], kvRow[hOff + d + 3], d3)
+                        d0 += decQ[hOff + d] * kvRow[hOff + d]
+                        d1 += decQ[hOff + d + 1] * kvRow[hOff + d + 1]
+                        d2 += decQ[hOff + d + 2] * kvRow[hOff + d + 2]
+                        d3 += decQ[hOff + d + 3] * kvRow[hOff + d + 3]
                         d += 4
                     }
                     val dot = (d0 + d1) + (d2 + d3)
@@ -662,7 +662,7 @@ internal class MarianModel private constructor(
                     val w = attnW[s]
                     val kvRow = ckv[off + s]
                     for (d in 0 until HEAD_DIM) {
-                        decCtx[hOff + d] = Math.fma(w, kvRow[vBase + d], decCtx[hOff + d])
+                        decCtx[hOff + d] += w * kvRow[vBase + d]
                     }
                 }
             }
@@ -1116,13 +1116,17 @@ internal fun layerNormInPlace(x: FloatArray, scale: FloatArray, bias: FloatArray
     val invStd = (1.0 / Math.sqrt(sq / n + 1e-5)).toFloat()
     val meanF = mean.toFloat()
     for (i in 0 until n) {
-        x[i] = Math.fma((x[i] - meanF) * invStd, scale[i], bias[i])
+        x[i] = ((x[i] - meanF) * invStd) * scale[i] + bias[i]
     }
 }
 
 // --- Small, C2-friendly native int8->fp32 matvec & GEMM kernels ---
 
 internal fun marianMatvecI8U2(wt: Array<ByteArray>, x: FloatArray, y: FloatArray, cols: Int, rows: Int) {
+    if (!HARDWARE_FMA) {
+        marianMatvecI8U2MulAdd(wt, x, y, cols, rows)
+        return
+    }
     run {
         val x0 = x[0]; val x1 = x[1]
         val c0 = wt[0]; val c1 = wt[1]
@@ -1137,6 +1141,21 @@ internal fun marianMatvecI8U2(wt: Array<ByteArray>, x: FloatArray, y: FloatArray
     }
 }
 
+internal fun marianMatvecI8U2MulAdd(wt: Array<ByteArray>, x: FloatArray, y: FloatArray, cols: Int, rows: Int) {
+    run {
+        val x0 = x[0]; val x1 = x[1]
+        val c0 = wt[0]; val c1 = wt[1]
+        for (r in 0 until rows) y[r] = x0 * c0[r].toFloat() + x1 * c1[r].toFloat()
+    }
+    var c = 2
+    while (c < cols) {
+        val x0 = x[c]; val x1 = x[c + 1]
+        val c0 = wt[c]; val c1 = wt[c + 1]
+        for (r in 0 until rows) y[r] = (y[r] + x0 * c0[r].toFloat()) + x1 * c1[r].toFloat()
+        c += 2
+    }
+}
+
 internal fun marianMatvecBiasI8U2(
     wt: Array<ByteArray>,
     bias: FloatArray,
@@ -1145,6 +1164,10 @@ internal fun marianMatvecBiasI8U2(
     cols: Int,
     rows: Int,
 ) {
+    if (!HARDWARE_FMA) {
+        marianMatvecBiasI8U2MulAdd(wt, bias, x, y, cols, rows)
+        return
+    }
     run {
         val x0 = x[0]; val x1 = x[1]
         val c0 = wt[0]; val c1 = wt[1]
@@ -1155,6 +1178,28 @@ internal fun marianMatvecBiasI8U2(
         val x0 = x[c]; val x1 = x[c + 1]
         val c0 = wt[c]; val c1 = wt[c + 1]
         for (r in 0 until rows) y[r] = Math.fma(x1, c1[r].toFloat(), Math.fma(x0, c0[r].toFloat(), y[r]))
+        c += 2
+    }
+}
+
+internal fun marianMatvecBiasI8U2MulAdd(
+    wt: Array<ByteArray>,
+    bias: FloatArray,
+    x: FloatArray,
+    y: FloatArray,
+    cols: Int,
+    rows: Int,
+) {
+    run {
+        val x0 = x[0]; val x1 = x[1]
+        val c0 = wt[0]; val c1 = wt[1]
+        for (r in 0 until rows) y[r] = (bias[r] + x0 * c0[r].toFloat()) + x1 * c1[r].toFloat()
+    }
+    var c = 2
+    while (c < cols) {
+        val x0 = x[c]; val x1 = x[c + 1]
+        val c0 = wt[c]; val c1 = wt[c + 1]
+        for (r in 0 until rows) y[r] = (y[r] + x0 * c0[r].toFloat()) + x1 * c1[r].toFloat()
         c += 2
     }
 }
@@ -1177,6 +1222,10 @@ internal fun marianMatvecAddSparseReluI8(
         nzVal[count] = hc * scale
         if (hc > 0f) count++
     }
+    if (!HARDWARE_FMA) {
+        marianSparseReluAccumMulAdd(wt, y, rows, nzIdx, nzVal, count)
+        return
+    }
     var k = 0
     val limit2 = count - 1
     while (k < limit2) {
@@ -1189,6 +1238,29 @@ internal fun marianMatvecAddSparseReluI8(
         val v0 = nzVal[k]
         val c0 = wt[nzIdx[k]]
         for (r in 0 until rows) y[r] = Math.fma(v0, c0[r].toFloat(), y[r])
+    }
+}
+
+internal fun marianSparseReluAccumMulAdd(
+    wt: Array<ByteArray>,
+    y: FloatArray,
+    rows: Int,
+    nzIdx: IntArray,
+    nzVal: FloatArray,
+    count: Int,
+) {
+    var k = 0
+    val limit2 = count - 1
+    while (k < limit2) {
+        val v0 = nzVal[k]; val v1 = nzVal[k + 1]
+        val c0 = wt[nzIdx[k]]; val c1 = wt[nzIdx[k + 1]]
+        for (r in 0 until rows) y[r] = (y[r] + v0 * c0[r].toFloat()) + v1 * c1[r].toFloat()
+        k += 2
+    }
+    if (k < count) {
+        val v0 = nzVal[k]
+        val c0 = wt[nzIdx[k]]
+        for (r in 0 until rows) y[r] += v0 * c0[r].toFloat()
     }
 }
 
@@ -1258,6 +1330,10 @@ internal fun marianSparseReluI8B4(
     System.arraycopy(bias, 0, y1, 0, rows)
     System.arraycopy(bias, 0, y2, 0, rows)
     System.arraycopy(bias, 0, y3, 0, rows)
+    if (!HARDWARE_FMA) {
+        marianSparseReluI8B4MulAdd(wt, h0, h1, h2, h3, y0, y1, y2, y3, rows, nzIdx, cnt)
+        return
+    }
     var k = 0
     val lim2 = cnt - 1
     while (k < lim2) {
@@ -1283,6 +1359,43 @@ internal fun marianSparseReluI8B4(
             y1[r] = Math.fma(a1, u, y1[r])
             y2[r] = Math.fma(a2, u, y2[r])
             y3[r] = Math.fma(a3, u, y3[r])
+        }
+    }
+}
+
+internal fun marianSparseReluI8B4MulAdd(
+    wt: Array<ByteArray>,
+    h0: FloatArray, h1: FloatArray, h2: FloatArray, h3: FloatArray,
+    y0: FloatArray, y1: FloatArray, y2: FloatArray, y3: FloatArray,
+    rows: Int,
+    nzIdx: IntArray,
+    cnt: Int,
+) {
+    var k = 0
+    val lim2 = cnt - 1
+    while (k < lim2) {
+        val a0 = h0[k]; val a1 = h1[k]; val a2 = h2[k]; val a3 = h3[k]
+        val b0 = h0[k + 1]; val b1 = h1[k + 1]; val b2 = h2[k + 1]; val b3 = h3[k + 1]
+        val w0 = wt[nzIdx[k]]; val w1 = wt[nzIdx[k + 1]]
+        for (r in 0 until rows) {
+            val u = w0[r].toFloat()
+            val v = w1[r].toFloat()
+            y0[r] = (y0[r] + a0 * u) + b0 * v
+            y1[r] = (y1[r] + a1 * u) + b1 * v
+            y2[r] = (y2[r] + a2 * u) + b2 * v
+            y3[r] = (y3[r] + a3 * u) + b3 * v
+        }
+        k += 2
+    }
+    if (k < cnt) {
+        val a0 = h0[k]; val a1 = h1[k]; val a2 = h2[k]; val a3 = h3[k]
+        val w0 = wt[nzIdx[k]]
+        for (r in 0 until rows) {
+            val u = w0[r].toFloat()
+            y0[r] += a0 * u
+            y1[r] += a1 * u
+            y2[r] += a2 * u
+            y3[r] += a3 * u
         }
     }
 }
@@ -1315,6 +1428,10 @@ internal fun marianGemmI8B4(
     cols: Int,
     rows: Int,
 ) {
+    if (!HARDWARE_FMA) {
+        marianGemmI8B4MulAdd(wt, x0, x1, x2, x3, y0, y1, y2, y3, cols, rows)
+        return
+    }
     run {
         val a0 = x0[0]; val a1 = x1[0]; val a2 = x2[0]; val a3 = x3[0]
         val b0 = x0[1]; val b1 = x1[1]; val b2 = x2[1]; val b3 = x3[1]
@@ -1345,6 +1462,43 @@ internal fun marianGemmI8B4(
     }
 }
 
+internal fun marianGemmI8B4MulAdd(
+    wt: Array<ByteArray>,
+    x0: FloatArray, x1: FloatArray, x2: FloatArray, x3: FloatArray,
+    y0: FloatArray, y1: FloatArray, y2: FloatArray, y3: FloatArray,
+    cols: Int,
+    rows: Int,
+) {
+    run {
+        val a0 = x0[0]; val a1 = x1[0]; val a2 = x2[0]; val a3 = x3[0]
+        val b0 = x0[1]; val b1 = x1[1]; val b2 = x2[1]; val b3 = x3[1]
+        val w0 = wt[0]; val w1 = wt[1]
+        for (r in 0 until rows) {
+            val u = w0[r].toFloat()
+            val v = w1[r].toFloat()
+            y0[r] = a0 * u + b0 * v
+            y1[r] = a1 * u + b1 * v
+            y2[r] = a2 * u + b2 * v
+            y3[r] = a3 * u + b3 * v
+        }
+    }
+    var c = 2
+    while (c < cols) {
+        val a0 = x0[c]; val a1 = x1[c]; val a2 = x2[c]; val a3 = x3[c]
+        val b0 = x0[c + 1]; val b1 = x1[c + 1]; val b2 = x2[c + 1]; val b3 = x3[c + 1]
+        val w0 = wt[c]; val w1 = wt[c + 1]
+        for (r in 0 until rows) {
+            val u = w0[r].toFloat()
+            val v = w1[r].toFloat()
+            y0[r] = (y0[r] + a0 * u) + b0 * v
+            y1[r] = (y1[r] + a1 * u) + b1 * v
+            y2[r] = (y2[r] + a2 * u) + b2 * v
+            y3[r] = (y3[r] + a3 * u) + b3 * v
+        }
+        c += 2
+    }
+}
+
 internal fun marianGemmI8B3(
     wt: Array<ByteArray>,
     x0: FloatArray, x1: FloatArray, x2: FloatArray,
@@ -1352,6 +1506,10 @@ internal fun marianGemmI8B3(
     cols: Int,
     rows: Int,
 ) {
+    if (!HARDWARE_FMA) {
+        marianGemmI8B3MulAdd(wt, x0, x1, x2, y0, y1, y2, cols, rows)
+        return
+    }
     run {
         val a0 = x0[0]; val a1 = x1[0]; val a2 = x2[0]
         val b0 = x0[1]; val b1 = x1[1]; val b2 = x2[1]
@@ -1380,6 +1538,41 @@ internal fun marianGemmI8B3(
     }
 }
 
+internal fun marianGemmI8B3MulAdd(
+    wt: Array<ByteArray>,
+    x0: FloatArray, x1: FloatArray, x2: FloatArray,
+    y0: FloatArray, y1: FloatArray, y2: FloatArray,
+    cols: Int,
+    rows: Int,
+) {
+    run {
+        val a0 = x0[0]; val a1 = x1[0]; val a2 = x2[0]
+        val b0 = x0[1]; val b1 = x1[1]; val b2 = x2[1]
+        val w0 = wt[0]; val w1 = wt[1]
+        for (r in 0 until rows) {
+            val u = w0[r].toFloat()
+            val v = w1[r].toFloat()
+            y0[r] = a0 * u + b0 * v
+            y1[r] = a1 * u + b1 * v
+            y2[r] = a2 * u + b2 * v
+        }
+    }
+    var c = 2
+    while (c < cols) {
+        val a0 = x0[c]; val a1 = x1[c]; val a2 = x2[c]
+        val b0 = x0[c + 1]; val b1 = x1[c + 1]; val b2 = x2[c + 1]
+        val w0 = wt[c]; val w1 = wt[c + 1]
+        for (r in 0 until rows) {
+            val u = w0[r].toFloat()
+            val v = w1[r].toFloat()
+            y0[r] = (y0[r] + a0 * u) + b0 * v
+            y1[r] = (y1[r] + a1 * u) + b1 * v
+            y2[r] = (y2[r] + a2 * u) + b2 * v
+        }
+        c += 2
+    }
+}
+
 internal fun marianGemmI8B2(
     wt: Array<ByteArray>,
     x0: FloatArray, x1: FloatArray,
@@ -1387,6 +1580,10 @@ internal fun marianGemmI8B2(
     cols: Int,
     rows: Int,
 ) {
+    if (!HARDWARE_FMA) {
+        marianGemmI8B2MulAdd(wt, x0, x1, y0, y1, cols, rows)
+        return
+    }
     run {
         val a0 = x0[0]; val a1 = x1[0]
         val b0 = x0[1]; val b1 = x1[1]
@@ -1408,6 +1605,39 @@ internal fun marianGemmI8B2(
             val v = w1[r].toFloat()
             y0[r] = Math.fma(b0, v, Math.fma(a0, u, y0[r]))
             y1[r] = Math.fma(b1, v, Math.fma(a1, u, y1[r]))
+        }
+        c += 2
+    }
+}
+
+internal fun marianGemmI8B2MulAdd(
+    wt: Array<ByteArray>,
+    x0: FloatArray, x1: FloatArray,
+    y0: FloatArray, y1: FloatArray,
+    cols: Int,
+    rows: Int,
+) {
+    run {
+        val a0 = x0[0]; val a1 = x1[0]
+        val b0 = x0[1]; val b1 = x1[1]
+        val w0 = wt[0]; val w1 = wt[1]
+        for (r in 0 until rows) {
+            val u = w0[r].toFloat()
+            val v = w1[r].toFloat()
+            y0[r] = a0 * u + b0 * v
+            y1[r] = a1 * u + b1 * v
+        }
+    }
+    var c = 2
+    while (c < cols) {
+        val a0 = x0[c]; val a1 = x1[c]
+        val b0 = x0[c + 1]; val b1 = x1[c + 1]
+        val w0 = wt[c]; val w1 = wt[c + 1]
+        for (r in 0 until rows) {
+            val u = w0[r].toFloat()
+            val v = w1[r].toFloat()
+            y0[r] = (y0[r] + a0 * u) + b0 * v
+            y1[r] = (y1[r] + a1 * u) + b1 * v
         }
         c += 2
     }
@@ -1443,6 +1673,10 @@ internal fun marianGemmBiasI8B4(
     cols: Int,
     rows: Int,
 ) {
+    if (!HARDWARE_FMA) {
+        marianGemmBiasI8B4MulAdd(wt, bias, x0, x1, x2, x3, y0, y1, y2, y3, cols, rows)
+        return
+    }
     run {
         val a0 = x0[0]; val a1 = x1[0]; val a2 = x2[0]; val a3 = x3[0]
         val b0 = x0[1]; val b1 = x1[1]; val b2 = x2[1]; val b3 = x3[1]
@@ -1474,6 +1708,45 @@ internal fun marianGemmBiasI8B4(
     }
 }
 
+internal fun marianGemmBiasI8B4MulAdd(
+    wt: Array<ByteArray>,
+    bias: FloatArray,
+    x0: FloatArray, x1: FloatArray, x2: FloatArray, x3: FloatArray,
+    y0: FloatArray, y1: FloatArray, y2: FloatArray, y3: FloatArray,
+    cols: Int,
+    rows: Int,
+) {
+    run {
+        val a0 = x0[0]; val a1 = x1[0]; val a2 = x2[0]; val a3 = x3[0]
+        val b0 = x0[1]; val b1 = x1[1]; val b2 = x2[1]; val b3 = x3[1]
+        val w0 = wt[0]; val w1 = wt[1]
+        for (r in 0 until rows) {
+            val bi = bias[r]
+            val u = w0[r].toFloat()
+            val v = w1[r].toFloat()
+            y0[r] = (bi + a0 * u) + b0 * v
+            y1[r] = (bi + a1 * u) + b1 * v
+            y2[r] = (bi + a2 * u) + b2 * v
+            y3[r] = (bi + a3 * u) + b3 * v
+        }
+    }
+    var c = 2
+    while (c < cols) {
+        val a0 = x0[c]; val a1 = x1[c]; val a2 = x2[c]; val a3 = x3[c]
+        val b0 = x0[c + 1]; val b1 = x1[c + 1]; val b2 = x2[c + 1]; val b3 = x3[c + 1]
+        val w0 = wt[c]; val w1 = wt[c + 1]
+        for (r in 0 until rows) {
+            val u = w0[r].toFloat()
+            val v = w1[r].toFloat()
+            y0[r] = (y0[r] + a0 * u) + b0 * v
+            y1[r] = (y1[r] + a1 * u) + b1 * v
+            y2[r] = (y2[r] + a2 * u) + b2 * v
+            y3[r] = (y3[r] + a3 * u) + b3 * v
+        }
+        c += 2
+    }
+}
+
 internal fun marianGemmBiasI8B3(
     wt: Array<ByteArray>,
     bias: FloatArray,
@@ -1482,6 +1755,10 @@ internal fun marianGemmBiasI8B3(
     cols: Int,
     rows: Int,
 ) {
+    if (!HARDWARE_FMA) {
+        marianGemmBiasI8B3MulAdd(wt, bias, x0, x1, x2, y0, y1, y2, cols, rows)
+        return
+    }
     run {
         val a0 = x0[0]; val a1 = x1[0]; val a2 = x2[0]
         val b0 = x0[1]; val b1 = x1[1]; val b2 = x2[1]
@@ -1511,6 +1788,43 @@ internal fun marianGemmBiasI8B3(
     }
 }
 
+internal fun marianGemmBiasI8B3MulAdd(
+    wt: Array<ByteArray>,
+    bias: FloatArray,
+    x0: FloatArray, x1: FloatArray, x2: FloatArray,
+    y0: FloatArray, y1: FloatArray, y2: FloatArray,
+    cols: Int,
+    rows: Int,
+) {
+    run {
+        val a0 = x0[0]; val a1 = x1[0]; val a2 = x2[0]
+        val b0 = x0[1]; val b1 = x1[1]; val b2 = x2[1]
+        val w0 = wt[0]; val w1 = wt[1]
+        for (r in 0 until rows) {
+            val bi = bias[r]
+            val u = w0[r].toFloat()
+            val v = w1[r].toFloat()
+            y0[r] = (bi + a0 * u) + b0 * v
+            y1[r] = (bi + a1 * u) + b1 * v
+            y2[r] = (bi + a2 * u) + b2 * v
+        }
+    }
+    var c = 2
+    while (c < cols) {
+        val a0 = x0[c]; val a1 = x1[c]; val a2 = x2[c]
+        val b0 = x0[c + 1]; val b1 = x1[c + 1]; val b2 = x2[c + 1]
+        val w0 = wt[c]; val w1 = wt[c + 1]
+        for (r in 0 until rows) {
+            val u = w0[r].toFloat()
+            val v = w1[r].toFloat()
+            y0[r] = (y0[r] + a0 * u) + b0 * v
+            y1[r] = (y1[r] + a1 * u) + b1 * v
+            y2[r] = (y2[r] + a2 * u) + b2 * v
+        }
+        c += 2
+    }
+}
+
 internal fun marianGemmBiasI8B2(
     wt: Array<ByteArray>,
     bias: FloatArray,
@@ -1519,6 +1833,10 @@ internal fun marianGemmBiasI8B2(
     cols: Int,
     rows: Int,
 ) {
+    if (!HARDWARE_FMA) {
+        marianGemmBiasI8B2MulAdd(wt, bias, x0, x1, y0, y1, cols, rows)
+        return
+    }
     run {
         val a0 = x0[0]; val a1 = x1[0]
         val b0 = x0[1]; val b1 = x1[1]
@@ -1541,6 +1859,41 @@ internal fun marianGemmBiasI8B2(
             val v = w1[r].toFloat()
             y0[r] = Math.fma(b0, v, Math.fma(a0, u, y0[r]))
             y1[r] = Math.fma(b1, v, Math.fma(a1, u, y1[r]))
+        }
+        c += 2
+    }
+}
+
+internal fun marianGemmBiasI8B2MulAdd(
+    wt: Array<ByteArray>,
+    bias: FloatArray,
+    x0: FloatArray, x1: FloatArray,
+    y0: FloatArray, y1: FloatArray,
+    cols: Int,
+    rows: Int,
+) {
+    run {
+        val a0 = x0[0]; val a1 = x1[0]
+        val b0 = x0[1]; val b1 = x1[1]
+        val w0 = wt[0]; val w1 = wt[1]
+        for (r in 0 until rows) {
+            val bi = bias[r]
+            val u = w0[r].toFloat()
+            val v = w1[r].toFloat()
+            y0[r] = (bi + a0 * u) + b0 * v
+            y1[r] = (bi + a1 * u) + b1 * v
+        }
+    }
+    var c = 2
+    while (c < cols) {
+        val a0 = x0[c]; val a1 = x1[c]
+        val b0 = x0[c + 1]; val b1 = x1[c + 1]
+        val w0 = wt[c]; val w1 = wt[c + 1]
+        for (r in 0 until rows) {
+            val u = w0[r].toFloat()
+            val v = w1[r].toFloat()
+            y0[r] = (y0[r] + a0 * u) + b0 * v
+            y1[r] = (y1[r] + a1 * u) + b1 * v
         }
         c += 2
     }

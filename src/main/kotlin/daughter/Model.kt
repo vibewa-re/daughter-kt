@@ -780,6 +780,10 @@ internal fun attentionScoresRevU8Fma(
     // Copy L1-hot Toeplitz slice (<= 512 B) so every inner FMA loop indexes arrays at zero offset,
     // preserving HotSpot C2 SuperWord AVX2 vectorization.
     System.arraycopy(posRev, posBase, scores, 0, curSize)
+    if (!HARDWARE_FMA) {
+        attentionScoresAccumMulAdd(kMat, qBuf, qOff, scores, curSize)
+        return
+    }
     var i = 0
     while (i < WIDTH) {
         val q0 = qBuf[qOff + i]; val q1 = qBuf[qOff + i + 1]; val q2 = qBuf[qOff + i + 2]; val q3 = qBuf[qOff + i + 3]
@@ -808,6 +812,11 @@ internal fun attentionScoresU8Fma(
     scores: FloatArray,
     curSize: Int,
 ) {
+    if (!HARDWARE_FMA) {
+        System.arraycopy(posRow, 0, scores, 0, curSize)
+        attentionScoresAccumMulAdd(kMat, qBuf, qOff, scores, curSize)
+        return
+    }
     // Peel i = 0..7 fusing posRow[t] directly (avoids arraycopy and 1 load of scores).
     run {
         val q0 = qBuf[qOff]; val q1 = qBuf[qOff + 1]; val q2 = qBuf[qOff + 2]; val q3 = qBuf[qOff + 3]
@@ -851,6 +860,10 @@ internal fun valueMixAdd128U8Fma(
     curSize: Int,
     out: FloatArray,
 ) {
+    if (!HARDWARE_FMA) {
+        valueMixAdd128MulAdd(vals, weights, curSize, out)
+        return
+    }
     var t = 0
     val limit8 = curSize - 7
     while (t < limit8) {
@@ -895,6 +908,10 @@ internal fun valueMixAdd128U8Fma(
 }
 
 internal fun matvec768U8Fma(mt: Array<FloatArray>, x: FloatArray, y: FloatArray) {
+    if (!HARDWARE_FMA) {
+        matvecMulAddU4(mt, x, y, QKV_OUT)
+        return
+    }
     run {
         val x0 = x[0]; val x1 = x[1]; val x2 = x[2]; val x3 = x[3]
         val x4 = x[4]; val x5 = x[5]; val x6 = x[6]; val x7 = x[7]
@@ -930,6 +947,10 @@ internal fun matvec768U8Fma(mt: Array<FloatArray>, x: FloatArray, y: FloatArray)
 
 /** Fused head matvec [output(384)+bias, ptrQ(128), ptrK(128)], peeling c=0..7 to avoid bias copy & zero-init. */
 internal fun matvec640BiasU8Fma(mt: Array<FloatArray>, x: FloatArray, biasRow: FloatArray, y: FloatArray) {
+    if (!HARDWARE_FMA) {
+        matvec640BiasMulAddU4(mt, x, biasRow, y)
+        return
+    }
     run {
         val x0 = x[0]; val x1 = x[1]; val x2 = x[2]; val x3 = x[3]
         val x4 = x[4]; val x5 = x[5]; val x6 = x[6]; val x7 = x[7]
@@ -974,6 +995,10 @@ internal fun matvec640BiasU8Fma(mt: Array<FloatArray>, x: FloatArray, biasRow: F
 }
 
 internal fun matvec128x128U8Fma(mt: Array<FloatArray>, x: FloatArray, y: FloatArray) {
+    if (!HARDWARE_FMA) {
+        matvecMulAddU4(mt, x, y, WIDTH)
+        return
+    }
     run {
         val x0 = x[0]; val x1 = x[1]; val x2 = x[2]; val x3 = x[3]
         val x4 = x[4]; val x5 = x[5]; val x6 = x[6]; val x7 = x[7]
@@ -1022,6 +1047,10 @@ internal fun matvecAddSparseRelu128(
         nzVal[count] = hc
         if (hc > 0f) count++
     }
+    if (!HARDWARE_FMA) {
+        matvecAddSparseRelu128MulAdd(mt, y, nzIdx, nzVal, count)
+        return
+    }
     var k = 0
     val limit8 = count - 7
     while (k < limit8) {
@@ -1068,6 +1097,10 @@ internal fun gemmB4U2Fma(
     cols: Int,
     rows: Int,
 ) {
+    if (!HARDWARE_FMA) {
+        gemmB4U2MulAdd(wt, xBatch, yBatch, count, cols, rows)
+        return
+    }
     var b = 0
     val limit4 = count - 3
     while (b < limit4) {
@@ -1116,6 +1149,10 @@ internal fun gemmTailU4Fma(
     cols: Int,
     rows: Int,
 ) {
+    if (!HARDWARE_FMA) {
+        gemmTailU4MulAdd(wt, xb, yb, cols, rows)
+        return
+    }
     for (r in 0 until rows) yb[r] = 0f
     var c = 0
     while (c < cols) {
@@ -1125,6 +1162,172 @@ internal fun gemmTailU4Fma(
             val a = Math.fma(x0, c0[r], yb[r])
             val b2 = Math.fma(x2, c2[r], x1 * c1[r])
             yb[r] = Math.fma(x3, c3[r], a) + b2
+        }
+        c += 4
+    }
+}
+
+// --- Non-FMA SIMD fallbacks (used automatically when HARDWARE_FMA is false) ---
+
+internal fun attentionScoresAccumMulAdd(
+    kMat: Array<FloatArray>,
+    qBuf: FloatArray,
+    qOff: Int,
+    scores: FloatArray,
+    curSize: Int,
+) {
+    var i = 0
+    while (i < WIDTH) {
+        val q0 = qBuf[qOff + i]; val q1 = qBuf[qOff + i + 1]; val q2 = qBuf[qOff + i + 2]; val q3 = qBuf[qOff + i + 3]
+        val k0 = kMat[i]; val k1 = kMat[i + 1]; val k2 = kMat[i + 2]; val k3 = kMat[i + 3]
+        for (t in 0 until curSize) {
+            scores[t] = (scores[t] + q0 * k0[t] + q1 * k1[t]) + (q2 * k2[t] + q3 * k3[t])
+        }
+        i += 4
+    }
+}
+
+internal fun valueMixAdd128MulAdd(
+    vals: Array<FloatArray>,
+    weights: FloatArray,
+    curSize: Int,
+    out: FloatArray,
+) {
+    var t = 0
+    val limit4 = curSize - 3
+    while (t < limit4) {
+        val w0 = weights[t]; val w1 = weights[t + 1]; val w2 = weights[t + 2]; val w3 = weights[t + 3]
+        val v0 = vals[t]; val v1 = vals[t + 1]; val v2 = vals[t + 2]; val v3 = vals[t + 3]
+        for (i in 0 until WIDTH) {
+            out[i] = (out[i] + w0 * v0[i] + w1 * v1[i]) + (w2 * v2[i] + w3 * v3[i])
+        }
+        t += 4
+    }
+    while (t < curSize) {
+        val w0 = weights[t]
+        val v0 = vals[t]
+        for (i in 0 until WIDTH) out[i] += w0 * v0[i]
+        t++
+    }
+}
+
+internal fun matvecMulAddU4(mt: Array<FloatArray>, x: FloatArray, y: FloatArray, rows: Int) {
+    run {
+        val x0 = x[0]; val x1 = x[1]; val x2 = x[2]; val x3 = x[3]
+        val c0 = mt[0]; val c1 = mt[1]; val c2 = mt[2]; val c3 = mt[3]
+        for (r in 0 until rows) y[r] = (x0 * c0[r] + x1 * c1[r]) + (x2 * c2[r] + x3 * c3[r])
+    }
+    var c = 4
+    while (c < WIDTH) {
+        val x0 = x[c]; val x1 = x[c + 1]; val x2 = x[c + 2]; val x3 = x[c + 3]
+        val c0 = mt[c]; val c1 = mt[c + 1]; val c2 = mt[c + 2]; val c3 = mt[c + 3]
+        for (r in 0 until rows) y[r] = (y[r] + x0 * c0[r] + x1 * c1[r]) + (x2 * c2[r] + x3 * c3[r])
+        c += 4
+    }
+}
+
+internal fun matvec640BiasMulAddU4(mt: Array<FloatArray>, x: FloatArray, biasRow: FloatArray, y: FloatArray) {
+    run {
+        val x0 = x[0]; val x1 = x[1]; val x2 = x[2]; val x3 = x[3]
+        val c0 = mt[0]; val c1 = mt[1]; val c2 = mt[2]; val c3 = mt[3]
+        for (r in 0 until VOCAB) y[r] = (biasRow[r] + x0 * c0[r] + x1 * c1[r]) + (x2 * c2[r] + x3 * c3[r])
+        for (r in VOCAB until HEAD_OUT) y[r] = (x0 * c0[r] + x1 * c1[r]) + (x2 * c2[r] + x3 * c3[r])
+    }
+    var c = 4
+    while (c < WIDTH) {
+        val x0 = x[c]; val x1 = x[c + 1]; val x2 = x[c + 2]; val x3 = x[c + 3]
+        val c0 = mt[c]; val c1 = mt[c + 1]; val c2 = mt[c + 2]; val c3 = mt[c + 3]
+        for (r in 0 until HEAD_OUT) y[r] = (y[r] + x0 * c0[r] + x1 * c1[r]) + (x2 * c2[r] + x3 * c3[r])
+        c += 4
+    }
+}
+
+internal fun matvecAddSparseRelu128MulAdd(
+    mt: Array<FloatArray>,
+    y: FloatArray,
+    nzIdx: IntArray,
+    nzVal: FloatArray,
+    count: Int,
+) {
+    var k = 0
+    val limit4 = count - 3
+    while (k < limit4) {
+        val v0 = nzVal[k]; val v1 = nzVal[k + 1]; val v2 = nzVal[k + 2]; val v3 = nzVal[k + 3]
+        val c0 = mt[nzIdx[k]]; val c1 = mt[nzIdx[k + 1]]; val c2 = mt[nzIdx[k + 2]]; val c3 = mt[nzIdx[k + 3]]
+        for (r in 0 until WIDTH) y[r] = (y[r] + v0 * c0[r] + v1 * c1[r]) + (v2 * c2[r] + v3 * c3[r])
+        k += 4
+    }
+    while (k < count) {
+        val v0 = nzVal[k]
+        val c0 = mt[nzIdx[k]]
+        for (r in 0 until WIDTH) y[r] += v0 * c0[r]
+        k++
+    }
+}
+
+internal fun gemmB4U2MulAdd(
+    wt: Array<FloatArray>,
+    xBatch: Array<FloatArray>,
+    yBatch: Array<FloatArray>,
+    count: Int,
+    cols: Int,
+    rows: Int,
+) {
+    var b = 0
+    val limit4 = count - 3
+    while (b < limit4) {
+        val x0 = xBatch[b]; val x1 = xBatch[b + 1]; val x2 = xBatch[b + 2]; val x3 = xBatch[b + 3]
+        val y0 = yBatch[b]; val y1 = yBatch[b + 1]; val y2 = yBatch[b + 2]; val y3 = yBatch[b + 3]
+        run {
+            val a0 = x0[0]; val a1 = x1[0]; val a2 = x2[0]; val a3 = x3[0]
+            val b0 = x0[1]; val b1 = x1[1]; val b2 = x2[1]; val b3 = x3[1]
+            val w0 = wt[0]; val w1 = wt[1]
+            for (r in 0 until rows) {
+                val u = w0[r]
+                val v = w1[r]
+                y0[r] = a0 * u + b0 * v
+                y1[r] = a1 * u + b1 * v
+                y2[r] = a2 * u + b2 * v
+                y3[r] = a3 * u + b3 * v
+            }
+        }
+        var c = 2
+        while (c < cols) {
+            val a0 = x0[c]; val a1 = x1[c]; val a2 = x2[c]; val a3 = x3[c]
+            val b0 = x0[c + 1]; val b1 = x1[c + 1]; val b2 = x2[c + 1]; val b3 = x3[c + 1]
+            val w0 = wt[c]; val w1 = wt[c + 1]
+            for (r in 0 until rows) {
+                val u = w0[r]
+                val v = w1[r]
+                y0[r] = (y0[r] + a0 * u) + b0 * v
+                y1[r] = (y1[r] + a1 * u) + b1 * v
+                y2[r] = (y2[r] + a2 * u) + b2 * v
+                y3[r] = (y3[r] + a3 * u) + b3 * v
+            }
+            c += 2
+        }
+        b += 4
+    }
+    while (b < count) {
+        gemmTailU4MulAdd(wt, xBatch[b], yBatch[b], cols, rows)
+        b++
+    }
+}
+
+internal fun gemmTailU4MulAdd(
+    wt: Array<FloatArray>,
+    xb: FloatArray,
+    yb: FloatArray,
+    cols: Int,
+    rows: Int,
+) {
+    for (r in 0 until rows) yb[r] = 0f
+    var c = 0
+    while (c < cols) {
+        val x0 = xb[c]; val x1 = xb[c + 1]; val x2 = xb[c + 2]; val x3 = xb[c + 3]
+        val c0 = wt[c]; val c1 = wt[c + 1]; val c2 = wt[c + 2]; val c3 = wt[c + 3]
+        for (r in 0 until rows) {
+            yb[r] = (yb[r] + x0 * c0[r] + x1 * c1[r]) + (x2 * c2[r] + x3 * c3[r])
         }
         c += 4
     }

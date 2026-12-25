@@ -12,6 +12,43 @@ internal const val PERIOD = 128
 internal const val HEADS = 2
 internal const val UNKNOWN = 1
 
+/**
+ * Detects whether the current CPU and JVM intrinsify `Math.fma` in hardware.
+ * On CPUs/VMs without hardware FMA (such as older Xeons or `kvm64` virtual CPUs),
+ * `Math.fma` falls back to pure-software `BigDecimal` emulation (~1000x slower).
+ */
+internal val HARDWARE_FMA: Boolean = detectHardwareFma()
+
+private fun probeFmaLoop(a: Float, b: Float, c: Float): Float {
+    var acc = c
+    for (i in 0 until 2048) acc = Math.fma(a, b, acc)
+    return acc
+}
+
+private fun probeMulAddLoop(a: Float, b: Float, c: Float): Float {
+    var acc = c
+    for (i in 0 until 2048) acc += a * b
+    return acc
+}
+
+private fun detectHardwareFma(): Boolean {
+    var sink = 0f
+    for (w in 0 until 8) {
+        sink += probeMulAddLoop(1.0001f, 0.9999f, sink * 1e-6f)
+        sink += probeFmaLoop(1.0001f, 0.9999f, sink * 1e-6f)
+    }
+    val t0 = System.nanoTime()
+    for (i in 0 until 4) sink += probeMulAddLoop(1.0001f, 0.9999f, sink * 1e-6f)
+    val mulAddNs = System.nanoTime() - t0
+
+    val t1 = System.nanoTime()
+    for (i in 0 until 4) sink += probeFmaLoop(1.0001f, 0.9999f, sink * 1e-6f)
+    val fmaNs = System.nanoTime() - t1
+
+    if (sink.isNaN()) return false
+    return fmaNs < maxOf(mulAddNs * 8L, 1_500_000L)
+}
+
 /** The two arithmetic implementations share vocabulary handling and the bounded, wiped pool. */
 internal abstract class DaughterEngine(vocabulary: String) {
     interface Session {

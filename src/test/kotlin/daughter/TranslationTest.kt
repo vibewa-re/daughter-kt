@@ -135,7 +135,9 @@ class TranslationTest {
             FloatArray(rows) { r ->
                 var sum = bias[r]
                 for (c in 0 until cols) if (hidden[b][c] > 0f) {
-                    sum = Math.fma(hidden[b][c] * scale, weights[c][r].toFloat(), sum)
+                    val v = hidden[b][c] * scale
+                    val w = weights[c][r].toFloat()
+                    sum = if (HARDWARE_FMA) Math.fma(v, w, sum) else sum + v * w
                 }
                 sum
             }
