@@ -1,0 +1,9 @@
+Local translation for Daughter uses Mozilla Firefox Translations models (Mozilla Public License 2.0, see MPL.txt).
+
+Models: https://github.com/mozilla/translations
+  Base URL: https://storage.googleapis.com/moz-fx-translations-data--303e-prod-translations-data/models/
+  zh-en: zh_hant-en/zh_hant_openlid_zh_tw_lr0002_WJi5Ozi7SZWC6hgfD5GhTA/exported/ (the one the Daughter page uses)
+  en-zh: en-zh_hant/zh_hant_llmaat_finetune10M_qe8_f2_aQ8azdOMQOSBVjBDOVDIZQ/exported/
+
+Models are downloaded on demand and verified against pinned SHA-256 hashes by `daughter.ModelDownloader`
+and executed natively in Kotlin by `daughter.MarianModel` / `daughter.SentencePiece`.

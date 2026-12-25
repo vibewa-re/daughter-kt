@@ -1,0 +1,6 @@
+#!/bin/sh
+# Try Daughter in the terminal: ./daughter, or ./daughter the moon tonight
+here=$(dirname "$(readlink -f "$0")")
+(cd "$here" && ./gradlew -q installDist) || exit 1
+export JAVA_OPTS="-Dfile.encoding=UTF-8 -Dstdout.encoding=UTF-8 $JAVA_OPTS"
+exec "$here/build/install/daughter/bin/daughter" "$@"

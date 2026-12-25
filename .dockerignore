@@ -1,0 +1,8 @@
+.git
+.env
+.gradle
+.kotlin
+**/build
+models
+translation/en-zh
+translation/zh-en

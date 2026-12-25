@@ -1,0 +1,22 @@
+name: daughter-kt
+
+services:
+  discord-bot:
+    build:
+      context: .
+      dockerfile: discord-bot/Dockerfile
+    environment:
+      DISCORD_TOKEN: ${DISCORD_TOKEN:?copy .env.example to .env and fill it in}
+      ALLOWED_USERS: ${ALLOWED_USERS:-}
+      WHITELIST_ENABLED: ${WHITELIST_ENABLED:-}
+      ADMIN_USERS: ${ADMIN_USERS:-}
+      USER_COOLDOWN_SECONDS: ${USER_COOLDOWN_SECONDS:-3}
+    restart: unless-stopped
+    init: true
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 1g
+    logging:
+      options: {max-size: 10m, max-file: "3"}
